@@ -179,3 +179,5 @@ bots/conf/
 # IDE files
 .vscode/
 .idea/
+improvements
+bots/gateway-files/

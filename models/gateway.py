@@ -8,11 +8,19 @@ from pydantic import BaseModel, Field
 
 
 class GatewayConfig(BaseModel):
-    """Configuration for Gateway container deployment"""
-    passphrase: str = Field(description="Gateway passphrase for configuration encryption")
+    """Configuration for Gateway container deployment.
+
+    The Gateway always runs secured (TLS + mTLS); there is intentionally no ``dev_mode`` and no
+    ``passphrase`` field (SEC-048):
+    - A Gateway that holds wallet keys must never be served over plain HTTP, so the API does not
+      support a dev/insecure mode.
+    - The Gateway (v2.x) uses a single ``GATEWAY_PASSPHRASE`` for *both* TLS cert-key decryption
+      and wallet encryption, and the shared mTLS cert set must be decryptable by this API's
+      clients (which use ``CONFIG_PASSWORD``). The passphrase is therefore always
+      ``CONFIG_PASSWORD``; a separate value would only break the API<->Gateway mTLS chain.
+    """
     image: str = Field(default="hummingbot/gateway:latest", description="Docker image for Gateway")
     port: int = Field(default=15888, description="Port for Gateway API")
-    dev_mode: bool = Field(default=True, description="Enable development mode")
 
 
 class GatewayStatus(BaseModel):
@@ -27,28 +35,6 @@ class GatewayStatus(BaseModel):
 # ============================================
 # Wallet Management Models
 # ============================================
-
-class CreateWalletRequest(BaseModel):
-    """Request to create a new wallet in Gateway"""
-    chain: str = Field(description="Blockchain chain (e.g., 'solana', 'ethereum')")
-    set_default: bool = Field(default=True, description="Set as default wallet for this chain")
-
-
-class ShowPrivateKeyRequest(BaseModel):
-    """Request to show private key for a wallet"""
-    chain: str = Field(description="Blockchain chain (e.g., 'solana', 'ethereum')")
-    address: str = Field(description="Wallet address")
-    passphrase: str = Field(description="Gateway passphrase for decryption")
-
-
-class SendTransactionRequest(BaseModel):
-    """Request to send a native token transaction"""
-    chain: str = Field(description="Blockchain chain (e.g., 'solana', 'ethereum')")
-    network: str = Field(description="Network (e.g., 'mainnet-beta', 'mainnet')")
-    address: str = Field(description="Sender wallet address")
-    to_address: str = Field(description="Recipient address")
-    amount: str = Field(description="Amount to send (in native token units)")
-
 
 class GatewayWalletCredential(BaseModel):
     """Credentials for adding an existing wallet to Gateway"""

@@ -10,18 +10,25 @@ from config import settings
 from deps import get_market_data_service
 from models import (
     AddTradingPairRequest,
+    AllTickersResponse,
+    ConnectorTickersResponse,
     FundingInfoRequest,
     FundingInfoResponse,
     OrderBookLevel,
     OrderBookQueryResult,
     OrderBookRequest,
     OrderBookResponse,
+    PoolPricesResponse,
     PriceForQuoteVolumeRequest,
     PriceForVolumeRequest,
     PriceRequest,
     PricesResponse,
     QuoteVolumeForPriceRequest,
+    RateRequest,
+    RatesResponse,
     RemoveTradingPairRequest,
+    SingleRateResponse,
+    TickerInfo,
     TradingPairResponse,
     VolumeForPriceRequest,
     VWAPForVolumeRequest,
@@ -68,18 +75,16 @@ async def get_candles(request: Request, candles_config: CandlesConfigRequest):
     try:
         market_data_service: MarketDataService = request.app.state.market_data_service
 
-        # Validate trading pair exists on the exchange before starting a feed
-        try:
-            await market_data_service.validate_trading_pair(
-                candles_config.connector_name, candles_config.trading_pair, candles_config.interval
-            )
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-
         candles_cfg = CandlesConfig(
             connector=candles_config.connector_name, trading_pair=candles_config.trading_pair,
             interval=candles_config.interval, max_records=candles_config.max_records)
-        candles_feed = market_data_service.get_candles_feed(candles_cfg)
+
+        # Creating the feed validates the trading pair on first use (cache hit afterwards);
+        # an invalid pair raises ValueError.
+        try:
+            candles_feed = await market_data_service.get_candles_feed(candles_cfg)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
         # Wait for the candles feed to be ready with a timeout
         timeout = settings.market_data.candles_ready_timeout
@@ -143,21 +148,18 @@ async def get_historical_candles(request: Request, config: HistoricalCandlesConf
     try:
         market_data_service: MarketDataService = request.app.state.market_data_service
 
-        # Validate trading pair exists on the exchange before fetching
-        try:
-            await market_data_service.validate_trading_pair(
-                config.connector_name, config.trading_pair, config.interval
-            )
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-
         candles_config = CandlesConfig(
             connector=config.connector_name,
             trading_pair=config.trading_pair,
             interval=config.interval
         )
 
-        candles = market_data_service.get_candles_feed(candles_config)
+        # Creating the feed validates the trading pair on first use (cache hit afterwards);
+        # an invalid pair raises ValueError.
+        try:
+            candles = await market_data_service.get_candles_feed(candles_config)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
         timeout = settings.market_data.candles_ready_timeout
         historical_data = await asyncio.wait_for(
@@ -272,6 +274,98 @@ async def get_prices(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching prices: {str(e)}")
+
+
+# ==================== Tickers & cross-rates ====================
+
+def _tickers_to_info(tickers) -> dict:
+    """Convert {pair: Ticker} to {pair: TickerInfo}."""
+    return {pair: TickerInfo(**t.to_dict()) for pair, t in tickers.items()}
+
+
+@router.get("/tickers", response_model=AllTickersResponse)
+async def get_all_tickers(
+        market_data_manager: MarketDataService = Depends(get_market_data_service)
+):
+    """Get the latest collected tickers from every connected exchange, grouped by connector."""
+    all_tickers = market_data_manager.get_tickers()
+    return AllTickersResponse(
+        tickers={name: _tickers_to_info(tickers) for name, tickers in all_tickers.items()}
+    )
+
+
+@router.get("/tickers/{connector_name}", response_model=ConnectorTickersResponse)
+async def get_connector_tickers(
+        connector_name: str,
+        market_data_manager: MarketDataService = Depends(get_market_data_service)
+):
+    """Get the latest collected tickers for a single connector."""
+    tickers = market_data_manager.get_tickers(connector_name).get(connector_name, {})
+    info = _tickers_to_info(tickers)
+    return ConnectorTickersResponse(connector=connector_name, count=len(info), tickers=info)
+
+
+@router.post("/rates", response_model=RatesResponse)
+async def get_rates(
+        request: RateRequest,
+        market_data_manager: MarketDataService = Depends(get_market_data_service)
+):
+    """
+    Resolve cross-rates for trading pairs from the collected ticker pool.
+
+    Rates are resolved via direct, reverse or bridged paths. When ``connector`` is set, only
+    that exchange's tickers are used; otherwise the merged multi-exchange pool is used.
+    """
+    rates = {}
+    for pair in request.trading_pairs:
+        if request.connector:
+            base, quote = pair.split("-") if "-" in pair else (pair, None)
+            rate = market_data_manager.get_rate_for_connector(request.connector, base, quote) if quote else None
+        else:
+            rate = market_data_manager.get_pair_rate(pair)
+        rates[pair] = float(rate) if rate else None
+    return RatesResponse(
+        quote_token=market_data_manager.quote_token,
+        connector=request.connector,
+        rates=rates,
+    )
+
+
+@router.get("/rate/{trading_pair}", response_model=SingleRateResponse)
+async def get_single_rate(
+        trading_pair: str,
+        connector: str = None,
+        market_data_manager: MarketDataService = Depends(get_market_data_service)
+):
+    """
+    Resolve a cross-rate for a single ``BASE-QUOTE`` trading pair from the ticker pool.
+
+    Pass ``?connector=<name>`` to restrict resolution to a single exchange's tickers.
+    """
+    if connector:
+        base, quote = trading_pair.split("-") if "-" in trading_pair else (trading_pair, None)
+        rate = market_data_manager.get_rate_for_connector(connector, base, quote) if quote else None
+    else:
+        rate = market_data_manager.get_pair_rate(trading_pair)
+    return SingleRateResponse(
+        trading_pair=trading_pair,
+        rate=float(rate) if rate else None,
+        quote_token=market_data_manager.quote_token,
+        connector=connector,
+    )
+
+
+@router.get("/pool-prices", response_model=PoolPricesResponse)
+async def get_pool_prices(
+        market_data_manager: MarketDataService = Depends(get_market_data_service)
+):
+    """Get a snapshot of the merged price pool used for cross-rate resolution."""
+    prices = {pair: float(price) for pair, price in market_data_manager.prices.items()}
+    return PoolPricesResponse(
+        quote_token=market_data_manager.quote_token,
+        prices_count=len(prices),
+        prices=prices,
+    )
 
 
 @router.post("/funding-info", response_model=FundingInfoResponse)
