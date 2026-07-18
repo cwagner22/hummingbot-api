@@ -656,7 +656,8 @@ class UnifiedConnectorService:
             )
 
         conn_setting = self._conn_settings[connector_name]
-        keys = BackendAPISecurity.api_keys(connector_name)
+        # Pass account_name so BackendAPISecurity looks up the right per-account credential
+        keys = BackendAPISecurity.api_keys(connector_name, account_name=account_name)
 
         init_params = conn_setting.conn_init_parameters(
             trading_pairs=[],
