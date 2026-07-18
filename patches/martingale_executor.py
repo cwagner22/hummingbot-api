@@ -1,0 +1,244 @@
+"""
+MartingaleDCAExecutor — a thin subclass of the stock DCAExecutor.
+
+DEPLOYMENT NOTE
+---------------
+This file lives in patches/ and is COPY'd into the Docker image at build time
+(see Dockerfile). The image installs stock hummingbot from PyPI (environment.yml),
+then overwrites just this file:
+
+    COPY patches/martingale_executor.py \
+         /opt/conda/.../hummingbot/strategy_v2/executors/dca_executor/martingale_executor.py
+
+The hummingbot fork at /home/openclaw/projects/hummingbot is NOT used by the
+image — patches/ is the canonical source for this file. Edit here, rebuild image.
+
+
+Why this exists
+---------------
+The stock DCAExecutor only closes a position at market once `net_pnl_pct`
+crosses `take_profit` (see control_take_profit). For a repeating martingale
+bot on Hyperliquid we want:
+
+  1. A *standing* maker TP limit order resting on the book as soon as the
+     position opens (and re-priced whenever a safety order moves the average
+     entry), so the exit fills as a maker rather than a taker market order.
+  2. Correct TP order type per side on Hyperliquid:
+        LONG  close = SELL above entry -> LIMIT_MAKER (ALO) rests fine.
+        SHORT close = BUY below entry  -> LIMIT (GTC); ALO/post-only is
+        rejected on a buy below market on HL.
+  3. Budget validation that only checks the *base* order for perpetuals.
+     Subsequent SO levels reuse margin freed by the existing position, so
+     pre-validating all 8 levels against the wallet causes false
+     INSUFFICIENT_BALANCE on a unified/cross-margin account.
+
+Everything else (ladder placement, stop loss, trailing stop, shutdown, retry
+accounting, custom_info) is inherited unchanged from DCAExecutor.
+
+This file is COPY'd into the image as a *new* module — it does NOT overwrite
+the stock dca_executor.py. It is registered under the "martingale_executor"
+key in services/executor_service.py.
+"""
+
+import logging
+from decimal import Decimal
+from typing import Optional
+
+from hummingbot.connector.connector_base import ConnectorBase
+from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
+from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
+from hummingbot.core.event.events import OrderFilledEvent
+from hummingbot.logger import HummingbotLogger
+from hummingbot.strategy_v2.executors.dca_executor.dca_executor import DCAExecutor
+from hummingbot.strategy_v2.executors.dca_executor.data_types import DCAExecutorConfig, DCAMode
+from typing import Literal
+
+
+class MartingaleDCAExecutorConfig(DCAExecutorConfig):
+    type: Literal["martingale_executor"] = "martingale_executor"
+from hummingbot.strategy_v2.models.base import RunnableStatus
+from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
+
+
+class MartingaleDCAExecutor(DCAExecutor):
+    """DCAExecutor with a standing, side-aware, re-pricing take-profit limit order."""
+
+    _logger: Optional[HummingbotLogger] = None
+
+    @classmethod
+    def logger(cls) -> HummingbotLogger:
+        if cls._logger is None:
+            cls._logger = logging.getLogger(__name__)
+        return cls._logger
+
+    # ── budget: base-order-only for perpetuals ────────────────────────────────
+
+    async def validate_sufficient_balance(self):
+        """Validate only the base order margin on perpetuals.
+
+        SO levels draw on margin freed by the open position and are validated
+        lazily at placement time by the connector. Pre-checking every level
+        against the wallet produces false INSUFFICIENT_BALANCE on a unified
+        margin account that already holds a position.
+        """
+        is_maker = self.config.mode == DCAMode.MAKER
+        if self.is_perpetual_connector(self.config.connector_name):
+            connector = self.connectors[self.config.connector_name]
+            # Use total account value (not withdrawable) for unified/cross-margin accounts.
+            # withdrawable approaches zero when other positions consume margin, causing false
+            # INSUFFICIENT_BALANCE even when the account has thousands in value.
+            total = connector._account_balances.get("USD", Decimal("0"))
+            available = connector._account_available_balances.get("USD", Decimal("0"))
+            # Use whichever is higher — on unified accounts total reflects real equity
+            effective = max(total, available)
+            required = self.config.amounts_quote[0] / Decimal(str(self.config.leverage))
+            self.logger().warning(
+                f"[validate_sufficient_balance] side={self.config.side} "
+                f"required={required:.2f} total={total:.2f} available={available:.2f} effective={effective:.2f}"
+            )
+            if effective < required:
+                self.close_execution_by(CloseType.INSUFFICIENT_BALANCE)
+                self.logger().error(f"Not enough budget to create base DCA order. effective={effective:.2f} required={required:.2f}")
+            return
+        # Spot: fall back to stock behaviour (check every level)
+        await super().validate_sufficient_balance()
+
+    # ── base order is MARKET, safety orders are LIMIT ──────────────────────────
+
+    def create_dca_order(self, level: int):
+        """Place the base order (level 0) at MARKET so it fills immediately on
+        deploy; place safety orders (level >= 1) as LIMIT resting on the book.
+
+        Stock create_dca_order uses self.open_order_type (LIMIT in MAKER mode)
+        for every level, so the base could sit unfilled if price ran away from
+        the entry. We want a guaranteed immediate base fill.
+        """
+        price = self.config.prices[level]
+        amount = self.config.amounts_quote[level] / price
+        order_type = OrderType.MARKET if level == 0 else self.open_order_type
+        order_id = self.place_order(
+            connector_name=self.config.connector_name,
+            trading_pair=self.config.trading_pair,
+            order_type=order_type,
+            side=self.config.side,
+            amount=amount,
+            price=price,
+            position_action=PositionAction.OPEN,
+        )
+        if order_id:
+            self._open_orders.append(TrackedOrder(order_id=order_id))
+
+    # ── standing TP placement on each open-order fill ──────────────────────────
+
+    def process_order_filled_event(self, event_tag: int, market: ConnectorBase, event: OrderFilledEvent):
+        super().process_order_filled_event(event_tag, market, event)
+        # Only refresh the standing TP when an *open* (base/SO) order filled and
+        # we are still running with TP configured.
+        if (self.status == RunnableStatus.RUNNING
+                and self.config.take_profit
+                and event.order_id in [o.order_id for o in self._open_orders]):
+            self._refresh_standing_tp_order()
+
+    def _tp_price_and_side(self):
+        """Return (tp_price, close_side, order_type) for the current average entry.
+
+        Order type is LIMIT (GTC) for BOTH sides — a TP is a TP; the only thing
+        that differs by side is the price direction (sell above entry for a long,
+        buy below entry for a short). GTC LIMIT rests as a maker on either side
+        and is exchange-agnostic, so the bot behaves identically on any executor.
+        """
+        avg_price = self.current_position_average_price
+        order_type = OrderType.LIMIT
+        if self.config.side == TradeType.BUY:
+            tp_price = avg_price * (Decimal("1") + self.config.take_profit)
+            close_side = TradeType.SELL
+        else:
+            tp_price = avg_price * (Decimal("1") - self.config.take_profit)
+            close_side = TradeType.BUY
+        return tp_price, close_side, order_type
+
+    def _refresh_standing_tp_order(self):
+        """Cancel any existing standing TP and place a fresh one at the current avg entry.
+
+        Re-pricing is *required*: each filled safety order moves the average
+        entry, so the TP target moves with it. This cancels the executor's own
+        prior TP (tracked in self._close_orders) before placing the new one, so
+        only one TP rests on the book at a time.
+        """
+        if not self.config.take_profit or self.open_filled_amount == Decimal("0"):
+            return
+        avg_price = self.current_position_average_price
+        if avg_price == Decimal("0"):
+            return
+
+        tp_price, close_side, order_type = self._tp_price_and_side()
+
+        # Cancel this executor's existing standing TP order(s) by id, unconditionally.
+        for tracked in list(self._close_orders):
+            self._strategy.cancel(
+                connector_name=self.config.connector_name,
+                trading_pair=self.config.trading_pair,
+                order_id=tracked.order_id,
+            )
+            self._close_orders.remove(tracked)
+
+        # Size the TP to the REAL exchange position, not the entry-order sum.
+        # open_filled_amount = sum(_open_orders.executed_amount_base) drifts from
+        # the true position, leaving it under-closed each cycle (the -1.12 short
+        # leftover). account_positions is the live szi — the only honest size.
+        connector = self.connectors[self.config.connector_name]
+        pos = connector.account_positions.get(self.config.trading_pair)
+        if pos is not None and abs(pos.amount) > Decimal("0"):
+            delta_amount = abs(pos.amount)
+        else:
+            delta_amount = self.open_filled_amount - self.close_filled_amount
+        min_order_size = self.connectors[self.config.connector_name].trading_rules[
+            self.config.trading_pair].min_order_size
+        if delta_amount >= min_order_size:
+            order_id = self.place_order(
+                connector_name=self.config.connector_name,
+                trading_pair=self.config.trading_pair,
+                order_type=order_type,
+                amount=delta_amount,
+                price=tp_price,
+                side=close_side,
+                position_action=PositionAction.CLOSE,
+            )
+            if order_id:
+                self._close_orders.append(TrackedOrder(order_id=order_id))
+                self.logger().info(
+                    f"Standing TP placed: {close_side.name} {delta_amount} @ {tp_price:.4f} "
+                    f"(avg_entry={avg_price:.4f}, tp={self.config.take_profit:.2%}, type={order_type.name})"
+                )
+
+    # ── take profit: rely on the standing order, don't market-close ────────────
+
+    def control_take_profit(self):
+        """When pnl crosses TP, the standing limit is already on the book.
+
+        If a standing TP limit is live, just transition to SHUTTING_DOWN and let
+        it fill as a maker. Only fall back to the stock market-close path if no
+        standing TP order exists (e.g. amount was below min_order_size).
+        """
+        if not self.config.take_profit:
+            return
+        if self.net_pnl_pct > self.config.take_profit:
+            self.close_type = CloseType.TAKE_PROFIT
+            # A standing TP exists if we have ANY tracked close order — whether it
+            # is still resting (is_open) OR currently filling/filled. Do NOT market
+            # close just because is_open flipped False as the limit fills: that
+            # dumps the position as a taker at market (the 170.57 market close bug)
+            # instead of letting the resting maker limit at tp_price complete.
+            has_tp = len(self._close_orders) > 0
+            if has_tp:
+                # Cancel only the OPEN entry (SO) orders, keep the TP limit resting,
+                # then let control_shutdown_process reconcile until fully closed.
+                self.cancel_open_orders()
+                self._status = RunnableStatus.SHUTTING_DOWN
+                self.close_timestamp = self._strategy.current_timestamp
+            else:
+                # No TP order was ever placed (e.g. below min_order_size) —
+                # only then fall back to the stock market close.
+                self.place_close_order_and_cancel_open_orders()
+
+

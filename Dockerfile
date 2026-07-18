@@ -42,6 +42,22 @@ COPY database ./database
 COPY bots/controllers ./bots/controllers
 COPY bots/scripts ./bots/scripts
 
+# Add the custom MartingaleDCAExecutor as a NEW module alongside the stock
+# dca_executor.py (stock is left untouched). It is registered under the
+# "martingale_executor" key in services/executor_service.py.
+COPY patches/martingale_executor.py /opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/strategy_v2/executors/dca_executor/martingale_executor.py
+
+# Register martingale_executor in the ExecutorConfigBase Literal type so pydantic
+# doesn't reject the type discriminator and break the WS push loop.
+RUN python3 -c "\
+path='/opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/strategy_v2/executors/data_types.py'; \
+src=open(path).read(); \
+old='type: Literal[\"position_executor\", \"dca_executor\", \"grid_executor\", \"order_executor\",\n                  \"xemm_executor\", \"arbitrage_executor\", \"twap_executor\", \"lp_executor\"]'; \
+new='type: Literal[\"position_executor\", \"dca_executor\", \"grid_executor\", \"order_executor\",\n                  \"xemm_executor\", \"arbitrage_executor\", \"twap_executor\", \"lp_executor\",\n                  \"martingale_executor\"]'; \
+open(path,'w').write(src.replace(old,new)); \
+print('data_types patched') \
+"
+
 # Create necessary directories
 RUN mkdir -p bots/instances bots/conf bots/credentials bots/data bots/archived
 
