@@ -17,6 +17,10 @@ from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import Arbit
 from hummingbot.strategy_v2.executors.data_types import ExecutorConfigBase
 from hummingbot.strategy_v2.executors.dca_executor.data_types import DCAExecutorConfig
 from hummingbot.strategy_v2.executors.dca_executor.dca_executor import DCAExecutor
+from hummingbot.strategy_v2.executors.dca_executor.martingale_executor import (
+    MartingaleDCAExecutor,
+    MartingaleDCAExecutorConfig,
+)
 from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
 from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecutorConfig
 from hummingbot.strategy_v2.executors.grid_executor.grid_executor import GridExecutor
@@ -77,6 +81,7 @@ class ExecutorService:
         "position_executor": (PositionExecutor, PositionExecutorConfig),
         "grid_executor": (GridExecutor, GridExecutorConfig),
         "dca_executor": (DCAExecutor, DCAExecutorConfig),
+        "martingale_executor": (MartingaleDCAExecutor, MartingaleDCAExecutorConfig),
         "arbitrage_executor": (ArbitrageExecutor, ArbitrageExecutorConfig),
         "twap_executor": (TWAPExecutor, TWAPExecutorConfig),
         "xemm_executor": (XEMMExecutor, XEMMExecutorConfig),
@@ -600,10 +605,32 @@ class ExecutorService:
         executor_type = metadata.get("executor_type")
 
         # Get executor_info and serialize
-        executor_info = executor.executor_info
-        result = json.loads(json.dumps(executor_info.model_dump(), default=_json_default))
-
-        # Add metadata
+        # martingale_executor uses MartingaleDCAExecutorConfig which is not in the
+        # stock AnyExecutorConfig union — calling executor.executor_info triggers a
+        # pydantic ValidationError that breaks the WS push loop. Build the dict
+        # directly from the executor state instead.
+        if executor_type == "martingale_executor":
+            from hummingbot.strategy_v2.models.base import RunnableStatus
+            cfg = executor.config
+            result = {
+                "id": cfg.id,
+                "timestamp": cfg.timestamp,
+                "type": "martingale_executor",
+                "status": executor.status.name if hasattr(executor.status, 'name') else str(executor.status),
+                "config": json.loads(json.dumps(cfg.model_dump(), default=_json_default)),
+                "net_pnl_pct": float(executor.net_pnl_pct) if hasattr(executor, 'net_pnl_pct') else 0.0,
+                "net_pnl_quote": float(executor.net_pnl_quote) if hasattr(executor, 'net_pnl_quote') else 0.0,
+                "cum_fees_quote": float(executor.cum_fees_quote) if hasattr(executor, 'cum_fees_quote') else 0.0,
+                "filled_amount_quote": float(executor.filled_amount_quote) if hasattr(executor, 'filled_amount_quote') else 0.0,
+                "is_active": executor.is_active if hasattr(executor, 'is_active') else True,
+                "is_trading": executor.is_trading if hasattr(executor, 'is_trading') else False,
+                "custom_info": executor.custom_info if hasattr(executor, 'custom_info') else {},
+                "close_type": executor.close_type.name if executor.close_type else None,
+                "close_type_str": str(executor.close_type) if executor.close_type else None,
+            }
+        else:
+            executor_info = executor.executor_info
+            result = json.loads(json.dumps(executor_info.model_dump(), default=_json_default))
         result["executor_id"] = executor_id
         result["executor_type"] = executor_type
         result["account_name"] = metadata.get("account_name")
@@ -621,29 +648,24 @@ class ExecutorService:
         result["is_active"] = not executor.is_closed
 
         # Add side from executor_info (it's a property, not serialized by model_dump)
-        side = executor_info.side
+        if executor_type == "martingale_executor":
+            side = executor.config.side
+        else:
+            side = executor_info.side
         if side is not None:
             # Convert TradeType enum or int to string
             result["side"] = side.name if hasattr(side, 'name') else str(side)
 
-        # Filter out heavy fields from custom_info
-        result["custom_info"] = self._strip_heavy_fields(result.get("custom_info"), executor_type)
+        # For grid executors, filter out heavy fields from custom_info
+        if executor_type == "grid_executor" and result.get("custom_info"):
+            heavy_fields = {"levels_by_state", "filled_orders", "failed_orders", "canceled_orders"}
+            result["custom_info"] = {k: v for k, v in result["custom_info"].items() if k not in heavy_fields}
 
         # Add log capture info
         result["error_count"] = self._log_capture.get_error_count(executor_id)
         result["last_error"] = self._log_capture.get_last_error(executor_id)
 
         return result
-
-    @staticmethod
-    def _strip_heavy_fields(custom_info: Optional[Dict], executor_type: Optional[str] = None) -> Optional[Dict]:
-        """Remove heavy fields from custom_info to reduce payload size."""
-        if not custom_info:
-            return custom_info
-        heavy_fields = {"fill_events"}
-        if executor_type == "grid_executor":
-            heavy_fields |= {"levels_by_state", "filled_orders", "failed_orders", "canceled_orders"}
-        return {k: v for k, v in custom_info.items() if k not in heavy_fields}
 
     def _format_db_record(self, record) -> Dict[str, Any]:
         """Format a database ExecutorRecord for API response."""
@@ -680,9 +702,7 @@ class ExecutorService:
             "cum_fees_quote": float(record.cum_fees_quote) if record.cum_fees_quote else 0.0,
             "filled_amount_quote": float(record.filled_amount_quote) if record.filled_amount_quote else 0.0,
             "config": json.loads(record.config) if record.config else None,
-            "custom_info": self._strip_heavy_fields(
-                json.loads(record.final_state), record.executor_type
-            ) if record.final_state else None,
+            "custom_info": json.loads(record.final_state) if record.final_state else None,
             "error_count": error_count,
             "last_error": last_error,
         }
