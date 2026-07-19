@@ -1,12 +1,17 @@
 services:
   hummingbot-api:
     container_name: hummingbot-api
-    image: hummingbot/hummingbot-api:latest
+    image: hummingbot-api-local:patched
     ports:
       - "8000:8000"
     volumes:
       - ./bots:/hummingbot-api/bots
-      - /var/run/docker.sock:/var/run/docker.sock
+      # SECURITY: docker.sock mount disabled — grants root-on-host to this container
+      # (attacker vector confirmed in the 2026-06-30 breach). Only needed for the
+      # /docker/* container-management + BotsOrchestrator endpoints, which the
+      # martingale/DCA-executor workflow does not use. Re-enable only if you need
+      # those endpoints, and only after re-assessing the risk.
+      # - /var/run/docker.sock:/var/run/docker.sock
       # Host metrics: mount the host's /proc read-only so the /system/resources
       # route reports HOST CPU/RAM/load instead of the container's.
       - /proc:/host/proc:ro

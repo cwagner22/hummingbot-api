@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 
 import logfire
 from dotenv import load_dotenv
+from docker.errors import DockerException
 
 # Apply the patch before importing hummingbot components
 from hummingbot.client.config import config_helpers
@@ -227,12 +228,23 @@ async def lifespan(app: FastAPI):
 
     backtesting_service = BacktestingService()
     docker_service = DockerService()
-    gateway_service = GatewayService()
+    # Optional: this box does not mount /var/run/docker.sock into this container
+    # (see docker-compose.yml SECURITY note). Gateway container management is
+    # unused by the DCA/martingale executor workflow — degrade gracefully instead
+    # of crashing app startup when Docker is unreachable.
+    try:
+        gateway_service = GatewayService()
+    except DockerException as e:
+        logging.warning(
+            f"Docker socket not available — Gateway container management is disabled. "
+            f"Executor-based trading (dca_executor, martingale) is unaffected. Error: {e}"
+        )
+        gateway_service = None
     # If a secured Gateway is already running but this API lost the shared mTLS certs (e.g. the
     # API container was recreated without the persisted bots/ mount), regenerate the cert set and
     # restart the Gateway so it loads a matching server cert. Non-fatal: the API must still boot
     # even when Docker is unavailable or the Gateway is simply not running.
-    if gateway_use_ssl:
+    if gateway_use_ssl and gateway_service is not None:
         try:
             reconcile = gateway_service.reconcile_certs()
             if reconcile.get("action") != "none":

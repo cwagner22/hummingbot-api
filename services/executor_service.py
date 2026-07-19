@@ -684,6 +684,16 @@ class ExecutorService:
         close_type = executor.close_type.name if executor.close_type else "UNKNOWN"
         logger.info(f"Executor {executor_id} completed with close_type: {close_type}")
 
+    @staticmethod
+    def _strip_heavy_fields(custom_info: Optional[Dict], executor_type: Optional[str] = None) -> Optional[Dict]:
+        """Remove heavy fields from custom_info to reduce payload size."""
+        if not custom_info:
+            return custom_info
+        heavy_fields = {"fill_events"}
+        if executor_type == "grid_executor":
+            heavy_fields |= {"levels_by_state", "filled_orders", "failed_orders", "canceled_orders"}
+        return {k: v for k, v in custom_info.items() if k not in heavy_fields}
+
     def _format_executor_info(
         self,
         executor_id: str,

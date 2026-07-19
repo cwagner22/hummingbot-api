@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import docker
+from docker.errors import DockerException
 
 from database import AsyncDatabaseManager, BotRunRepository, ControllerPerformanceRepository
 from services.docker_service import DockerService
@@ -26,8 +27,19 @@ class BotsOrchestrator:
         self.broker_username = broker_username
         self.broker_password = broker_password
 
-        # Initialize Docker client
-        self.docker_client = docker.from_env()
+        # Initialize Docker client. Optional: this box intentionally does not mount
+        # /var/run/docker.sock into this container (see docker-compose.yml SECURITY
+        # note) since the martingale/DCA-executor workflow never needs container
+        # orchestration. Degrade gracefully instead of crashing app startup.
+        try:
+            self.docker_client = docker.from_env()
+        except DockerException as e:
+            logger.warning(
+                f"Docker socket not available — container orchestration features "
+                f"(BotsOrchestrator container list/start/stop) are disabled. "
+                f"Executor-based trading (dca_executor, martingale) is unaffected. Error: {e}"
+            )
+            self.docker_client = None
 
         # Initialize MQTT manager
         self.mqtt_manager = MQTTManager(host=broker_host, port=broker_port, username=broker_username, password=broker_password)
@@ -64,6 +76,8 @@ class BotsOrchestrator:
         return await loop.run_in_executor(None, self._sync_get_active_containers)
 
     def _sync_get_active_containers(self):
+        if self.docker_client is None:
+            return []
         return [
             container.name
             for container in self.docker_client.containers.list()

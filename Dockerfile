@@ -58,6 +58,20 @@ open(path,'w').write(src.replace(old,new)); \
 print('data_types patched') \
 "
 
+# Disable Hyperliquid builder-fee injection: BUILDER_SUPPORTED=True makes every order carry
+# a builder-fee field that Hyperliquid rejects until the wallet does a one-time on-chain
+# approveBuilderFee signature. The fee (0.1bps) benefits Hummingbot Foundation, not us, so
+# skipping it entirely avoids the approval step and its extra failure mode for new wallets.
+RUN python3 -c "\
+path='/opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/connector/derivative/hyperliquid_perpetual/hyperliquid_perpetual_constants.py'; \
+src=open(path).read(); \
+old='BUILDER_SUPPORTED = True'; \
+new='BUILDER_SUPPORTED = False'; \
+assert old in src, 'BUILDER_SUPPORTED = True not found - upstream may have changed'; \
+open(path,'w').write(src.replace(old,new)); \
+print('hyperliquid builder fee disabled') \
+"
+
 # Create necessary directories
 RUN mkdir -p bots/instances bots/conf bots/credentials bots/data bots/archived
 
