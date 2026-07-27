@@ -40,7 +40,9 @@ the stock dca_executor.py. It is registered under the "martingale_executor"
 key in services/executor_service.py.
 """
 
+import asyncio
 import logging
+import math
 from decimal import Decimal
 from typing import Optional
 
@@ -182,16 +184,28 @@ class MartingaleDCAExecutor(DCAExecutor):
             )
             self._close_orders.remove(tracked)
 
-        # Size the TP to the REAL exchange position, not the entry-order sum.
-        # open_filled_amount = sum(_open_orders.executed_amount_base) drifts from
-        # the true position, leaving it under-closed each cycle (the -1.12 short
-        # leftover). account_positions is the live szi — the only honest size.
+        # Size the TP to the REAL exchange position, not blindly to one source.
+        #
+        # Two candidate sizes, each wrong in a DIFFERENT scenario:
+        #   - open_filled_amount - close_filled_amount: updated SYNCHRONOUSLY by
+        #     process_order_filled_event (no lag) but resets to 0 on a fresh
+        #     executor object reattaching to an already-open exchange position
+        #     (watcher restart) even though the real position is nonzero.
+        #   - account_positions[pair]: the true exchange szi, but only refreshed
+        #     by the connector's REST status-poll loop (SHORT_POLL_INTERVAL=5s).
+        #     A fast sequence of SO fills (multiple fills inside 5s) re-prices
+        #     the TP against a STALE, smaller position each time — the exact
+        #     mechanism that produced the -1.61 SPCX leftover on bot_2 and the
+        #     +0.36 leftover on bot1 (2026-07-23).
+        #
+        # Since under-closing (not over-closing) is the failure mode we're
+        # guarding against, take whichever source reports the LARGER size —
+        # each one under-reports only in the scenario the other one covers.
         connector = self.connectors[self.config.connector_name]
         pos = connector.account_positions.get(self.config.trading_pair)
-        if pos is not None and abs(pos.amount) > Decimal("0"):
-            delta_amount = abs(pos.amount)
-        else:
-            delta_amount = self.open_filled_amount - self.close_filled_amount
+        exchange_amount = abs(pos.amount) if pos is not None else Decimal("0")
+        tracked_amount = self.open_filled_amount - self.close_filled_amount
+        delta_amount = max(exchange_amount, tracked_amount)
         min_order_size = self.connectors[self.config.connector_name].trading_rules[
             self.config.trading_pair].min_order_size
         if delta_amount >= min_order_size:
@@ -240,5 +254,75 @@ class MartingaleDCAExecutor(DCAExecutor):
                 # No TP order was ever placed (e.g. below min_order_size) —
                 # only then fall back to the stock market close.
                 self.place_close_order_and_cancel_open_orders()
+
+    # ── shutdown reconciliation: NEVER fall back to stock market-close ─────────
+
+    async def control_shutdown_process(self):
+        """Override the stock shutdown loop entirely.
+
+        BUG THIS FIXES (found 2026-07-24, after the -1.61/+0.36 SPCX leftover
+        incident on 2026-07-23): the stock DCAExecutor.control_shutdown_process
+        assumes the close order is a single one-shot MARKET order. Our standing
+        TP is a re-priced LIMIT order that gets cancelled + replaced repeatedly
+        during RUNNING via _refresh_standing_tp_order. A stale/delayed websocket
+        update for an already-replaced TP order id can satisfy the stock
+        heuristic:
+
+            if order.order.is_done and order.executed_amount_base == 0:
+                # "might be an error" -> cancel it, drop from _close_orders
+
+        even though nothing is actually wrong — it's just a routine cancel-for-
+        reprice, not a real failure. Once _close_orders empties out this way,
+        the STOCK code falls into:
+
+            else:
+                self.place_close_order_and_cancel_open_orders()
+
+        — a MARKET close sized from open_filled_amount (the exact math from
+        the ORIGINAL undersized-close bug, since fixed in _refresh_standing_tp_
+        order but NOT in this stock fallback), which also cancels the whole
+        safety-order ladder and can terminate the cycle on a wrong size. This
+        produced 4 executor redeploys in ~40 seconds on 2026-07-23 and left
+        both bots with growing, mismatched residual positions.
+
+        Fix: never invoke that stock fallback. If we ever have zero tracked
+        close orders while shutting down (whether because none was ever placed,
+        or one just got stale-dropped), re-place a correctly-sized standing TP
+        via our OWN _refresh_standing_tp_order (which sizes from
+        max(exchange_position, tracked_fills) — the already-fixed math). Only
+        actually terminate the cycle once close_filled_amount provably matches
+        open_filled_amount — the same exit condition the stock code uses, just
+        without the dangerous branch that gets there via the wrong path.
+        """
+        if math.isclose(self.open_filled_amount, self.close_filled_amount):
+            self.close_execution_by(self.close_type)
+            return
+
+        if self._close_orders:
+            connector = self.connectors[self.config.connector_name]
+            await connector._update_orders_with_error_handler(
+                orders=[order.order for order in self._close_orders if order.order],
+                error_handler=connector._handle_update_error_for_active_order,
+            )
+            for order in list(self._close_orders):
+                self.update_tracked_orders_with_order_id(order.order_id)
+                if order.order and order.order.is_done and order.executed_amount_base == Decimal("0"):
+                    self.logger().warning(
+                        f"Standing TP order {order.order_id} reports done with zero "
+                        f"fill (stale update for an already cancel/replaced order, "
+                        f"not a real failure) — dropping from tracking, will re-place "
+                        f"via _refresh_standing_tp_order instead of a market close."
+                    )
+                    self._close_orders.remove(order)
+                    self._failed_orders.append(order)
+
+        # No tracked close order right now (either never placed one, e.g. TP
+        # amount was below min_order_size, or just dropped a stale one above).
+        # Re-place a correctly-sized standing TP instead of the stock
+        # place_close_order_and_cancel_open_orders() market-close fallback.
+        if not self._close_orders:
+            self._refresh_standing_tp_order()
+
+        await asyncio.sleep(5.0)
 
 

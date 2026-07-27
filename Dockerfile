@@ -75,6 +75,15 @@ print('hyperliquid builder fee disabled') \
 # Create necessary directories
 RUN mkdir -p bots/instances bots/conf bots/credentials bots/data bots/archived
 
+# SECURITY (2026-07-24): run as a non-root user instead of the image's
+# default root. miniconda3's base image has no built-in non-root user, so
+# create one explicitly at uid/gid 1000 — matching the host's `hermes` user,
+# which already owns the bind-mounted ./bots directory, so no chown of the
+# conda env / app files is needed beyond what's created here.
+RUN groupadd -g 1000 hbapi && useradd -u 1000 -g 1000 -m hbapi && \
+    chown -R hbapi:hbapi /hummingbot-api /opt/conda/envs/hummingbot-api
+USER hbapi
+
 # Expose port
 EXPOSE 8000
 

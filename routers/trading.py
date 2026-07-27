@@ -141,6 +141,36 @@ async def get_positions(
         all_positions = []
         all_connectors = connector_service.get_all_trading_connectors()
 
+        # BUG FIX (2026-07-27): when filter_request.account_names/connector_names are
+        # explicitly given, this used to only check the PASSIVE get_all_trading_connectors()
+        # cache. Right after an hummingbot-api restart, a requested account's connector may
+        # not be in that cache yet (it's populated lazily, on first actual use) — so the loop
+        # below would silently skip it and return an empty position list for an account it
+        # never even queried, with no error surfaced anywhere. This produced a real incident:
+        # trading-bot-watcher's orphan-position safety check (which explicitly requests one
+        # account+connector) got an empty result right after a restart, believed no position
+        # existed, and deployed a fresh executor on top of a real 0.82 SPCX leftover position.
+        #
+        # Fix: when the caller explicitly names accounts/connectors, force-create those
+        # connectors (get_account_positions() already does this via get_trading_connector()
+        # internally for ad-hoc/single lookups) instead of only trusting the passive cache.
+        # This makes explicit filtered lookups reliable immediately after a restart, which is
+        # exactly when an orphan-position check is most likely to matter.
+        if filter_request.account_names and filter_request.connector_names:
+            accounts_to_check = filter_request.account_names
+            for account_name in accounts_to_check:
+                for connector_name in filter_request.connector_names:
+                    if "_perpetual" not in connector_name:
+                        continue
+                    try:
+                        positions = await accounts_service.get_account_positions(account_name, connector_name)
+                        for position in positions:
+                            position["_cursor_id"] = f"{account_name}:{connector_name}:{position.get('trading_pair', '')}"
+                        all_positions.extend(positions)
+                    except Exception as e:
+                        logger.warning(f"Failed to get positions for {account_name}/{connector_name}: {e}")
+            return paginate_by_cursor(all_positions, filter_request.cursor, filter_request.limit)
+
         # Filter accounts
         accounts_to_check = filter_request.account_names if filter_request.account_names else list(all_connectors.keys())
 
