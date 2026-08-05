@@ -2,6 +2,13 @@ services:
   hummingbot-api:
     container_name: hummingbot-api
     image: hummingbot-api-local:patched
+    # FIX (2026-08-05): this service had NO restart policy while postgres/emqx below
+    # both have restart: unless-stopped. A hard crash (segfault, exit 139) on
+    # 2026-08-04 23:59 left the container dead for 8+ hours with nothing to bring
+    # it back — trading-bot-watcher correctly detected the outage but had no API
+    # to redeploy against, so a TP fill during the outage left bot_2 flat with no
+    # executor to redeploy a fresh cycle until this was caught manually.
+    restart: unless-stopped
     ports:
       - "8000:8000"
     volumes:
