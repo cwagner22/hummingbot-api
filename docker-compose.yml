@@ -9,6 +9,18 @@ services:
     # to redeploy against, so a TP fill during the outage left bot_2 flat with no
     # executor to redeploy a fresh cycle until this was caught manually.
     restart: unless-stopped
+    # FIX (2026-08-05): enable core dumps for this container so a future segfault
+    # (like the exit-139 crash on 2026-08-04 23:59) leaves an analyzable core file
+    # instead of nothing. Requires host-level kernel.core_pattern to point at a
+    # plain file/pipe (set in /etc/sysctl.d/60-docker-coredump.conf, root-only
+    # /var/crash/docker-cores/ dir) — apport's default pattern fails to resolve
+    # the crashed process's path once the container's mount namespace tears down.
+    # SECURITY: this process holds decrypted HL/Bybit private keys in memory —
+    # a core dump is a full memory snapshot, so treat any generated file as a
+    # secret: pull the backtrace, then delete it. Dump dir is root-only, not
+    # readable by the hermes account.
+    ulimits:
+      core: -1
     ports:
       - "8000:8000"
     volumes:
