@@ -21,6 +21,14 @@ services:
     # readable by the hermes account.
     ulimits:
       core: -1
+    # FIX (2026-08-20): run uvicorn on the stock asyncio loop instead of uvloop.
+    # Root cause of the recurring segfaults (Jul 27, Aug 5 01:41 UTC, Aug 20):
+    # uvloop 0.22.1 has an open upstream segfault bug (MagicStack/uvloop#706) in
+    # its C-level handle cleanup (uv_close_handle_cb during uv__run_closing_handles).
+    # Core dump core-uvicorn-1-1787190015 confirmed: SIGSEGV -> abort() in libc with
+    # uvloop/loop.cpython-312 on the stack. The watchers' constant WS/HTTP connection
+    # churn is the trigger. Upstream reporter confirms --loop asyncio eliminates it.
+    entrypoint: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--loop", "asyncio"]
     ports:
       - "8000:8000"
     volumes:
