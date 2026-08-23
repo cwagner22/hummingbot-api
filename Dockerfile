@@ -47,6 +47,14 @@ COPY bots/scripts ./bots/scripts
 # "martingale_executor" key in services/executor_service.py.
 COPY patches/martingale_executor.py /opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/strategy_v2/executors/dca_executor/martingale_executor.py
 
+# Replace the stock bybit_perpetual_derivative.py: fixes a dimensionally-wrong
+# unrealized_pnl formula in the WS position-update path (was multiplying the
+# entry-cost term by leverage, producing garbage like -$26k on a real +$2k
+# position). See the FIX comment inside the file for the full explanation and
+# why this is confirmed present, unfixed, in upstream hummingbot/hummingbot
+# master. Paired with the position-cache fix in services/perpetual_trading_service.py.
+COPY patches/bybit_perpetual_derivative.py /opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/connector/derivative/bybit_perpetual/bybit_perpetual_derivative.py
+
 # Register martingale_executor in the ExecutorConfigBase Literal type so pydantic
 # doesn't reject the type discriminator and break the WS push loop.
 RUN python3 -c "\

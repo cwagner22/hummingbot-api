@@ -149,6 +149,87 @@ class PerpetualTradingService:
             logger.error(f"Failed to get position mode: {e}")
             raise HTTPException(status_code=500, detail=f"Failed to get position mode: {str(e)}")
 
+    async def _refresh_bybit_positions_from_exchange(self, connector) -> None:
+        """Refresh the connector's position cache straight from Bybit's REST API.
+
+        WHY THIS EXISTS (2026-08-23):
+        The stock refresh path, connector._update_positions(), only polls symbols
+        already present in connector._trading_pairs -- but every trading connector
+        is constructed with trading_pairs=[] (unified_connector_service.
+        _create_trading_connector), and nothing populates that list on boot.
+        Result: after ANY hummingbot-api restart, /trading/positions returns []
+        for real open positions until a Bybit WS position-change event happens to
+        fire. It only ever LOOKED reliable because this container historically ran
+        for months without a restart, accumulating WS pushes in RAM.
+
+        Bonus fix: the WS push path (_process_account_position_event) computes
+        unrealized_pnl = position_value - amount*entry_price*LEVERAGE, which is
+        dimensionally wrong (confirmed present in upstream hummingbot master too)
+        and produced garbage like -$26k on a +$2k position. This refresh instead
+        takes Bybit's own `unrealisedPnl` field verbatim, so the cached value the
+        API serves is the exchange's own number.
+
+        Implementation notes:
+        - path_url must be the whole GET_POSITIONS_PATH_URL dict; bybit web_utils
+          resolves linear/inverse from the trading_pair kwarg. Passing a plain
+          string crashes with "string indices must be integers".
+        - trading_pair="BTC-USDT" is ONLY for URL resolution (any linear pair
+          works); the request itself is account-wide via settleCoin, no symbol
+          filter, so it discovers every open position without pre-registration.
+        - limit_id=GET_LIMIT_ID (global) is mandatory: per-pair limit ids only
+          exist for pairs known at connector construction; letting _api_request
+          derive a per-pair id crashes the throttler with
+          AttributeError: NoneType object has no attribute weight.
+        """
+        from decimal import Decimal
+
+        import hummingbot.connector.derivative.bybit_perpetual.bybit_perpetual_constants as bybit_constants
+        from hummingbot.connector.derivative.position import Position
+        from hummingbot.core.data_type.common import PositionSide
+
+        resp = await connector._api_get(
+            path_url=bybit_constants.GET_POSITIONS_PATH_URL,
+            params={"category": "linear", "settleCoin": "USDT"},
+            is_auth_required=True,
+            limit_id=bybit_constants.GET_LIMIT_ID,
+            trading_pair="BTC-USDT",
+        )
+        result = resp.get("result", {}) if isinstance(resp, dict) else {}
+
+        fresh = {}
+        for data in result.get("list", []):
+            ex_symbol = data.get("symbol")
+            if not ex_symbol:
+                continue
+            try:
+                size = Decimal(str(data.get("size", "0") or "0"))
+            except Exception:
+                continue
+            if size == 0:
+                continue
+            try:
+                pair = await connector.trading_pair_associated_to_exchange_symbol(ex_symbol)
+            except Exception:
+                logger.warning(f"bybit position refresh: unknown symbol {ex_symbol}, skipping")
+                continue
+            side = PositionSide.LONG if data.get("side") == "Buy" else PositionSide.SHORT
+            pos_key = connector._perpetual_trading.position_key(pair, side)
+            fresh[pos_key] = Position(
+                trading_pair=pair,
+                position_side=side,
+                unrealized_pnl=Decimal(str(data.get("unrealisedPnl", "0") or "0")),
+                entry_price=Decimal(str(data.get("avgPrice", "0") or "0")),
+                amount=size * (Decimal("-1.0") if side == PositionSide.SHORT else Decimal("1.0")),
+                leverage=Decimal(str(data.get("leverage", "1") or "1")),
+            )
+
+        # Drop stale cached positions no longer open on the exchange, then set fresh.
+        for key in list(connector._perpetual_trading.account_positions.keys()):
+            if key not in fresh:
+                connector._perpetual_trading.remove_position(key)
+        for key, pos in fresh.items():
+            connector._perpetual_trading.set_position(key, pos)
+
     async def get_account_positions(self, account_name: str, connector_name: str) -> List[Dict]:
         """
         Get current positions for a specific perpetual connector.
@@ -169,8 +250,15 @@ class PerpetualTradingService:
             raise HTTPException(status_code=400, detail=f"Connector '{connector_name}' does not support position tracking")
 
         try:
-            # Force position update to ensure current market prices are used
-            await connector._update_positions()
+            # Force position update to ensure current market prices are used.
+            # bybit_perpetual uses a direct exchange-wide refresh (see
+            # _refresh_bybit_positions_from_exchange docstring) because
+            # _update_positions() is a silent no-op on freshly-created
+            # connectors and its WS-push fallback caches garbage PnL.
+            if connector_name == "bybit_perpetual":
+                await self._refresh_bybit_positions_from_exchange(connector)
+            else:
+                await connector._update_positions()
 
             positions = []
             raw_positions = connector.account_positions
