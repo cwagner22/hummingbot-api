@@ -33,6 +33,22 @@ services:
       - "8000:8000"
     volumes:
       - ./bots:/hummingbot-api/bots
+      # NO-REBUILD PATCH MECHANISM (2026-08-24): bind-mount the two files
+      # patched tonight directly over their container paths. This overlays
+      # at CONTAINER START, not image build — edit the host file + `docker
+      # compose restart hummingbot-api`, no `docker build` needed, ever.
+      # Crucially, it also survives an image UPGRADE: if the base
+      # environment.yml pulls a newer hummingbot/hummingbot-api release with
+      # a different bybit_perpetual_derivative.py or perpetual_trading_service.py
+      # inside, this mount still wins at that same path — you don't silently
+      # lose the fix to a rebuild. (The Dockerfile COPY steps for these same
+      # two files are LEFT IN PLACE as a second layer: they make `patches/`
+      # the source of truth even for a from-scratch rebuild with no compose
+      # file involved, e.g. a fresh `docker build` on another host. Belt and
+      # suspenders — the volume mount is what makes local edits reload
+      # without a rebuild; the COPY is what makes the image self-contained.)
+      - ./patches/bybit_perpetual_derivative.py:/opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/connector/derivative/bybit_perpetual/bybit_perpetual_derivative.py:ro
+      - ./services/perpetual_trading_service.py:/hummingbot-api/services/perpetual_trading_service.py:ro
       # SECURITY: docker.sock mount disabled — grants root-on-host to this container
       # (attacker vector confirmed in the 2026-06-30 breach). Only needed for the
       # /docker/* container-management + BotsOrchestrator endpoints, which the
