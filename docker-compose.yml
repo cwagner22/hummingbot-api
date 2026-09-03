@@ -49,6 +49,28 @@ services:
       # without a rebuild; the COPY is what makes the image self-contained.)
       - ./patches/bybit_perpetual_derivative.py:/opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/connector/derivative/bybit_perpetual/bybit_perpetual_derivative.py:ro
       - ./services/perpetual_trading_service.py:/hummingbot-api/services/perpetual_trading_service.py:ro
+      # 2026-08-26: accounts_service.py patched to register a trading pair with
+      # the connector (connector.add_trading_pair()) before placing an order for
+      # it, if not already known — closes the same rate-limiter NoneType-weight
+      # crash for the order-placement path (bybit_perpetual_derivative.py above
+      # only covers start_network()/dynamic add, not place_trade()'s call site).
+      - ./services/accounts_service.py:/hummingbot-api/services/accounts_service.py:ro
+      # 2026-09-03: MEMORY LEAK FIX. market_data_service.py + ticker_sources.py
+      # clear exception __traceback__ on the ticker-collection path. The bybit
+      # ticker fetch fans out 834 per-pair requests against a much lower rate
+      # limit, so it times out every cycle; the retained TimeoutError traceback
+      # pinned all 834 finished coroutines + their Ticker/TradingRule locals,
+      # every 30s, forever -> 5.1GB RSS / 9.2M objects over 7 days.
+      - ./services/market_data_service.py:/hummingbot-api/services/market_data_service.py:ro
+      - ./services/ticker_sources.py:/hummingbot-api/services/ticker_sources.py:ro
+      # 2026-09-03: WS ORPHAN-LOOP FIX. The executor push loops caught bare
+      # `except Exception`, which swallowed client-disconnect errors and left the
+      # loop polling a dead socket forever (verified: task never exited, kept
+      # polling the service). Now disconnects end the loop while transient errors
+      # still retry. websocket_manager.py additionally learns uvicorn's
+      # ClientDisconnected (an OSError subclass) which its handler was missing.
+      - ./services/executor_ws_manager.py:/hummingbot-api/services/executor_ws_manager.py:ro
+      - ./services/websocket_manager.py:/hummingbot-api/services/websocket_manager.py:ro
       # SECURITY: docker.sock mount disabled — grants root-on-host to this container
       # (attacker vector confirmed in the 2026-06-30 breach). Only needed for the
       # /docker/* container-management + BotsOrchestrator endpoints, which the

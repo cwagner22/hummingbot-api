@@ -13,6 +13,20 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
 from fastapi import WebSocket
+from starlette.websockets import WebSocketDisconnect
+
+try:  # uvicorn raises this from the sansio websocket impl on a dead client
+    from uvicorn.protocols.utils import ClientDisconnected as _ClientDisconnected
+except ImportError:  # pragma: no cover - uvicorn versions without this symbol
+    _ClientDisconnected = ConnectionError  # type: ignore[misc,assignment]
+
+# BUGFIX (2026-09-03): every push loop below caught bare `except Exception`, which
+# swallowed client-disconnect errors and left the loop polling forever against a
+# dead socket. The task then only ever died via remove_connection(). Reproduced:
+# after the client vanished the loop kept polling the service 90 times/sec-equivalent
+# and never exited (task.done() == False). These are the disconnect signals that must
+# terminate a push loop instead of being logged and retried.
+_DISCONNECT_ERRORS = (WebSocketDisconnect, _ClientDisconnected, RuntimeError, ConnectionError)
 
 from services.executor_service import ExecutorService
 from services.market_data_service import MarketDataService
@@ -281,6 +295,9 @@ class ExecutorWebSocketManager:
                             "total_count": len(executors),
                             "timestamp": time.time(),
                         })
+                except _DISCONNECT_ERRORS as e:
+                    logger.info(f"[WS-Exec] executors push loop stopping, client gone: {e!r}")
+                    return
                 except Exception as e:
                     logger.error(f"[WS-Exec] executors push error: {e}", exc_info=True)
                 await asyncio.sleep(sub.update_interval)
@@ -304,6 +321,9 @@ class ExecutorWebSocketManager:
                             "data": data,
                             "timestamp": time.time(),
                         })
+                except _DISCONNECT_ERRORS as e:
+                    logger.info(f"[WS-Exec] executor_detail push loop stopping, client gone: {e!r}")
+                    return
                 except Exception as e:
                     logger.error(f"[WS-Exec] executor_detail push error: {e}", exc_info=True)
                 await asyncio.sleep(sub.update_interval)
@@ -327,6 +347,9 @@ class ExecutorWebSocketManager:
                             "data": data,
                             "timestamp": time.time(),
                         })
+                except _DISCONNECT_ERRORS as e:
+                    logger.info(f"[WS-Exec] summary push loop stopping, client gone: {e!r}")
+                    return
                 except Exception as e:
                     logger.error(f"[WS-Exec] summary push error: {e}", exc_info=True)
                 await asyncio.sleep(sub.update_interval)
@@ -353,6 +376,9 @@ class ExecutorWebSocketManager:
                             "data": data,
                             "timestamp": time.time(),
                         })
+                except _DISCONNECT_ERRORS as e:
+                    logger.info(f"[WS-Exec] performance push loop stopping, client gone: {e!r}")
+                    return
                 except Exception as e:
                     logger.error(f"[WS-Exec] performance push error: {e}", exc_info=True)
                 await asyncio.sleep(sub.update_interval)
@@ -425,6 +451,9 @@ class ExecutorWebSocketManager:
                             "data": payload,
                             "timestamp": time.time(),
                         })
+                except _DISCONNECT_ERRORS as e:
+                    logger.info(f"[WS-Exec] positions push loop stopping, client gone: {e!r}")
+                    return
                 except Exception as e:
                     logger.error(f"[WS-Exec] positions push error: {e}", exc_info=True)
                 await asyncio.sleep(sub.update_interval)
@@ -454,6 +483,9 @@ class ExecutorWebSocketManager:
                             "total_count": current_count,
                             "timestamp": time.time(),
                         })
+                except _DISCONNECT_ERRORS as e:
+                    logger.info(f"[WS-Exec] logs push loop stopping, client gone: {e!r}")
+                    return
                 except Exception as e:
                     logger.error(f"[WS-Exec] logs push error: {e}", exc_info=True)
                 await asyncio.sleep(sub.update_interval)
@@ -484,6 +516,9 @@ class ExecutorWebSocketManager:
                             "data": payload,
                             "timestamp": time.time(),
                         })
+                except _DISCONNECT_ERRORS as e:
+                    logger.info(f"[WS-Exec] bot_status push loop stopping, client gone: {e!r}")
+                    return
                 except Exception as e:
                     logger.error(f"[WS-Exec] bot_status push error: {e}", exc_info=True)
                 await asyncio.sleep(sub.update_interval)
@@ -517,6 +552,9 @@ class ExecutorWebSocketManager:
                             "bot_count": len(payload),
                             "timestamp": time.time(),
                         })
+                except _DISCONNECT_ERRORS as e:
+                    logger.info(f"[WS-Exec] all_bots_status push loop stopping, client gone: {e!r}")
+                    return
                 except Exception as e:
                     logger.error(f"[WS-Exec] all_bots_status push error: {e}", exc_info=True)
                 await asyncio.sleep(sub.update_interval)

@@ -268,9 +268,16 @@ async def fetch_tickers(connector, connector_name: str) -> Dict[str, Ticker]:
         if adapter is not None:
             return await asyncio.wait_for(adapter(connector), timeout=_FETCH_TIMEOUT)
         return await asyncio.wait_for(_generic(connector, connector_name), timeout=_FETCH_TIMEOUT)
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as e:
+        # MEMORY LEAK FIX (2026-09-03): on timeout the exception's __traceback__ pins
+        # every frame of the await chain, which holds the whole per-pair request
+        # fan-out (834 coroutines for bybit_perpetual) and their locals. This path
+        # fires every ticker cycle for bybit (fan-out >> rate limit), so without
+        # clearing it each cycle retained another generation -> 5.1GB RSS over 7d.
+        e.__traceback__ = None
         logger.warning(f"Ticker fetch timed out for '{connector_name}'")
         return {}
     except Exception as e:  # noqa: BLE001 - one exchange failing must not break the cycle
-        logger.warning(f"Failed to fetch tickers for '{connector_name}': {e}")
+        e.__traceback__ = None
+        logger.warning(f"Failed to fetch tickers for '{connector_name}': {e!r}")
         return {}

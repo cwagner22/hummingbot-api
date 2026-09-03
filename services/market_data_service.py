@@ -652,12 +652,27 @@ class MarketDataService:
         )
 
         for result in results:
-            if isinstance(result, Exception):
-                logger.warning(f"Ticker collection task failed: {result}")
+            if isinstance(result, BaseException):
+                # MEMORY LEAK FIX (2026-09-03): return_exceptions=True hands back the
+                # exception OBJECT with its __traceback__ still attached. That traceback
+                # pins every frame of the await chain, and those frames hold the entire
+                # per-pair request fan-out (834 coroutines for bybit_perpetual) plus
+                # their locals (Ticker/TradingRule/aiohttp request objects).
+                #
+                # Because this loop runs every `ticker_update_interval` seconds and the
+                # bybit fetch reliably times out (fan-out >> rate limit), each cycle
+                # retained another full generation -> 5.1GB RSS / 9.2M objects over 7d.
+                # Measured: holding the exceptions leaked +1608 coroutines over 4 cycles;
+                # clearing __traceback__ leaked 0.
+                logger.warning(f"Ticker collection task failed: {result!r}")
+                result.__traceback__ = None
                 continue
             name, tickers = result
             if tickers:
                 self._tickers[name] = tickers
+
+        # Drop the last strong reference to the exception objects before rebuilding.
+        del results
 
         self._rebuild_price_pool()
 

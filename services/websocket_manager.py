@@ -7,6 +7,11 @@ from typing import Dict, List, Optional
 
 from fastapi import WebSocket
 from fastapi.websockets import WebSocketDisconnect
+
+try:  # uvicorn raises this from the sansio websocket impl on a dead client
+    from uvicorn.protocols.utils import ClientDisconnected as _ClientDisconnected
+except ImportError:  # pragma: no cover - uvicorn versions without this symbol
+    _ClientDisconnected = ConnectionError  # type: ignore[misc,assignment]
 from hummingbot.core.event.event_forwarder import SourceInfoEventForwarder
 from hummingbot.core.event.events import OrderBookEvent, OrderBookTradeEvent
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
@@ -210,7 +215,7 @@ class WebSocketManager:
                             "data": last_record,
                             "timestamp": time.time(),
                         })
-                except (WebSocketDisconnect, RuntimeError):
+                except (WebSocketDisconnect, _ClientDisconnected, RuntimeError, ConnectionError):
                     logger.info(f"WebSocket disconnected, stopping candles push [{sub.subscription_id}]")
                     break
                 except Exception as e:
@@ -243,7 +248,7 @@ class WebSocketManager:
                         "data": {"bids": bids, "asks": asks},
                         "timestamp": time.time(),
                     })
-                except (WebSocketDisconnect, RuntimeError):
+                except (WebSocketDisconnect, _ClientDisconnected, RuntimeError, ConnectionError):
                     logger.info(f"WebSocket disconnected, stopping order book push [{sub.subscription_id}]")
                     break
                 except Exception as e:
@@ -299,7 +304,7 @@ class WebSocketManager:
                         "data": trades,
                         "timestamp": time.time(),
                     })
-                except (WebSocketDisconnect, RuntimeError):
+                except (WebSocketDisconnect, _ClientDisconnected, RuntimeError, ConnectionError):
                     logger.info(f"WebSocket disconnected, stopping trades push [{sub.subscription_id}]")
                     break
                 except Exception as e:

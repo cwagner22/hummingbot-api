@@ -862,6 +862,34 @@ class AccountsService:
 
         connector = await self._connector_service.get_trading_connector(account_name, connector_name)
 
+        # Register the pair's rate limits with the connector's throttler if it
+        # wasn't known at construction time (every connector is created with
+        # trading_pairs=[] — see unified_connector_service._create_trading_connector
+        # — so a pair traded for the first time via a manually-entered/externally-
+        # placed position, rather than through the market-data/order-book flow,
+        # never gets its pair-specific rate limit registered, and the throttler
+        # crashes with AttributeError: NoneType.weight on the first authenticated
+        # request for it).
+        #
+        # Deliberately NOT calling connector.add_trading_pair() here: that also
+        # subscribes to the order-book WebSocket and (for perpetuals) fetches
+        # funding info — unbounded async I/O with no timeout. Observed live
+        # (2026-08-26): it hung >60s with no exception and never returned,
+        # blocking this endpoint indefinitely. This block only does the
+        # synchronous, no-I/O piece that's actually needed for the rate limiter.
+        if trading_pair not in connector.trading_pairs:
+            try:
+                build_fn = getattr(connector.web_utils, "_build_private_pair_specific_rate_limits", None)
+                if build_fn is not None and hasattr(connector, "_throttler"):
+                    connector._throttler.add_rate_limits(build_fn([trading_pair]))
+                if isinstance(getattr(connector, "_trading_pairs", None), list):
+                    connector._trading_pairs.append(trading_pair)
+            except Exception:
+                logger.exception(
+                    f"Failed to register rate limits for new pair {trading_pair} on {connector_name} — "
+                    f"proceeding with order placement anyway."
+                )
+
         # Validate price for limit orders
         if order_type in [OrderType.LIMIT, OrderType.LIMIT_MAKER] and price is None:
             raise HTTPException(status_code=400, detail="Price is required for LIMIT and LIMIT_MAKER orders")
