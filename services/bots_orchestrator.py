@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import docker
+# OURS: needed for graceful degradation when /var/run/docker.sock is not mounted.
+from docker.errors import DockerException
 
 from database import AsyncDatabaseManager, BotRunRepository, ControllerPerformanceRepository
 from services.docker_service import DockerService
@@ -26,8 +28,21 @@ class BotsOrchestrator:
         self.broker_username = broker_username
         self.broker_password = broker_password
 
-        # Initialize Docker client
-        self.docker_client = docker.from_env()
+        # Initialize Docker client. OURS: this box intentionally does not mount
+        # /var/run/docker.sock into this container (it grants root-on-host; confirmed
+        # attacker vector in the 2026-06-30 breach). The martingale/DCA-executor
+        # workflow never needs container orchestration, and upstream dropped the
+        # graceful handling here — without this the whole app dies at startup with
+        # DockerException. Degrade instead of crashing.
+        try:
+            self.docker_client = docker.from_env()
+        except DockerException as e:
+            logger.warning(
+                f"Docker socket not available — container orchestration features "
+                f"(BotsOrchestrator container list/start/stop) are disabled. "
+                f"Executor-based trading (dca_executor, martingale) is unaffected. Error: {e}"
+            )
+            self.docker_client = None
 
         # Initialize MQTT manager
         self.mqtt_manager = MQTTManager(host=broker_host, port=broker_port, username=broker_username, password=broker_password)
@@ -64,6 +79,9 @@ class BotsOrchestrator:
         return await loop.run_in_executor(None, self._sync_get_active_containers)
 
     def _sync_get_active_containers(self):
+        # OURS: docker_client is None when /var/run/docker.sock is not mounted.
+        if self.docker_client is None:
+            return []
         return [
             container.name
             for container in self.docker_client.containers.list()

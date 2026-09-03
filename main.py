@@ -6,6 +6,8 @@ from urllib.parse import urlparse
 
 import logfire
 from dotenv import load_dotenv
+# OURS: needed for the graceful docker.sock degradation below (we do not mount the socket).
+from docker.errors import DockerException
 
 # Apply the patch before importing hummingbot components
 from hummingbot.client.config import config_helpers
@@ -264,13 +266,34 @@ async def lifespan(app: FastAPI):
     )
 
     backtesting_service = BacktestingService()
-    docker_service = DockerService()
-    gateway_service = GatewayService()
+    # OURS (re-applied 2026-09-03): we deliberately do NOT mount /var/run/docker.sock
+    # (it grants root-on-host; confirmed attacker vector in the 2026-06-30 breach).
+    # Upstream 5d63ba9 shipped graceful degradation here and a later upstream commit
+    # dropped it, assuming the socket is always present -- with it absent, DockerService()
+    # / GatewayService() raise DockerException and the whole app dies at startup
+    # ("Application startup failed. Exiting."). Container management is unused by the
+    # DCA/martingale executor workflow, so degrade instead of crashing.
+    try:
+        docker_service = DockerService()
+    except DockerException as e:
+        logging.warning(
+            f"Docker socket not available — container management (/docker/*) is disabled. "
+            f"Executor-based trading (dca_executor, martingale) is unaffected. Error: {e}"
+        )
+        docker_service = None
+    try:
+        gateway_service = GatewayService()
+    except DockerException as e:
+        logging.warning(
+            f"Docker socket not available — Gateway container management is disabled. "
+            f"Executor-based trading (dca_executor, martingale) is unaffected. Error: {e}"
+        )
+        gateway_service = None
     # If a secured Gateway is already running but this API lost the shared mTLS certs (e.g. the
     # API container was recreated without the persisted bots/ mount), regenerate the cert set and
     # restart the Gateway so it loads a matching server cert. Non-fatal: the API must still boot
     # even when Docker is unavailable or the Gateway is simply not running.
-    if gateway_use_ssl:
+    if gateway_use_ssl and gateway_service is not None:
         try:
             reconcile = gateway_service.reconcile_certs()
             if reconcile.get("action") != "none":
@@ -283,7 +306,7 @@ async def lifespan(app: FastAPI):
     # poll loop from spamming errors for the many deployments that never run a Gateway.
     # Plain-HTTP setups may point at a Gateway this API doesn't manage, so keep polling there.
     try:
-        gateway_is_running = gateway_service.is_running()
+        gateway_is_running = gateway_service.is_running() if gateway_service is not None else False
     except Exception as e:
         logging.warning(f"Could not determine Gateway container state: {e}")
         gateway_is_running = False
@@ -363,7 +386,8 @@ async def lifespan(app: FastAPI):
     market_data_service.stop()
     await connector_service.stop_all()
     GatewayHttpClient.get_instance().stop_monitor()
-    docker_service.cleanup()
+    if docker_service is not None:
+        docker_service.cleanup()
     await db_manager.close()
 
     logging.info("All services stopped")
