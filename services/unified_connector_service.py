@@ -22,7 +22,7 @@ from hummingbot.client.settings import AllConnectorSettings
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.connector_metrics_collector import TradeVolumeMetricCollector
 from hummingbot.connector.exchange_py_base import ExchangePyBase
-from hummingbot.connector.gateway.gateway_base import GatewayBase as Gateway
+from hummingbot.connector.gateway.gateway import Gateway
 from hummingbot.connector.perpetual_derivative_py_base import PerpetualDerivativePyBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
@@ -33,6 +33,13 @@ from utils.hummingbot_api_config_adapter import HummingbotAPIConfigAdapter
 from utils.security import BackendAPISecurity
 
 logger = logging.getLogger(__name__)
+
+
+class UnknownConnectorError(ValueError):
+    """Raised when a connector name is not a known Hummingbot connector.
+
+    Subclasses ValueError so existing ``except ValueError`` handlers keep working.
+    """
 
 
 class UnifiedConnectorService:
@@ -91,6 +98,17 @@ class UnifiedConnectorService:
             True if perpetual connector, False otherwise
         """
         return isinstance(connector, PerpetualDerivativePyBase)
+
+    def is_gateway_connector(self, connector: ConnectorBase) -> bool:
+        """Check if connector is a unified Gateway (on-chain) connector.
+
+        Args:
+            connector: The connector instance to check
+
+        Returns:
+            True if Gateway connector, False otherwise
+        """
+        return isinstance(connector, Gateway)
 
     # =========================================================================
     # Trading Connector Management (authenticated, per-account)
@@ -173,6 +191,14 @@ class UnifiedConnectorService:
     # Data Connector Management (non-authenticated, shared)
     # =========================================================================
 
+    def is_known_connector(self, connector_name: str) -> bool:
+        """True if the name is a known Hummingbot exchange connector.
+
+        Gateway network connectors (e.g. 'solana-mainnet-beta') are not in AllConnectorSettings
+        and therefore return False.
+        """
+        return connector_name in self._conn_settings
+
     def get_data_connector(self, connector_name: str) -> ConnectorBase:
         """
         Get or create a non-authenticated data connector for public market data.
@@ -242,7 +268,53 @@ class UnifiedConnectorService:
 
         except Exception as e:
             logger.error(f"Error starting data connector {connector_name}: {e}")
+            self._purge_trading_pair_registration(connector, trading_pair)
             return False
+
+    async def _is_trading_pair_supported(
+        self,
+        connector: ConnectorBase,
+        trading_pair: str
+    ) -> bool:
+        """Check that a trading pair exists in the connector's symbol map.
+
+        Registering an unknown pair poisons the order book WebSocket loop for every
+        other pair: the data source iterates over all registered pairs when
+        subscribing, so a single unknown pair raises and aborts the whole
+        subscription, which then retries and fails forever.
+        """
+        if not hasattr(connector, "exchange_symbol_associated_to_pair"):
+            return True
+        try:
+            await connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+            return True
+        except KeyError:
+            return False
+        except Exception as e:
+            # Symbol map unavailable (network error, etc.) - don't block on it
+            logger.warning(f"Could not validate {trading_pair} against symbol map: {e}")
+            return True
+
+    def _purge_trading_pair_registration(
+        self,
+        connector: ConnectorBase,
+        trading_pair: str
+    ):
+        """Unregister a trading pair from the connector and its order book tracker.
+
+        Used to roll back a failed registration so a pair that never got an order
+        book cannot break the shared WebSocket subscription.
+        """
+        targets = [getattr(connector, "_trading_pairs", None)]
+        tracker = getattr(connector, "order_book_tracker", None)
+        if tracker is not None:
+            targets.append(getattr(tracker, "_trading_pairs", None))
+
+        for pairs in targets:
+            # Connector and tracker often share the same list object
+            if pairs is not None and trading_pair in pairs:
+                pairs.remove(trading_pair)
+                logger.info(f"Unregistered {trading_pair} after failed order book initialization")
 
     # =========================================================================
     # Best Connector Selection (THE KEY FIX)
@@ -346,6 +418,14 @@ class UnifiedConnectorService:
                     return True
             except Exception:
                 pass
+
+        # Reject pairs the exchange doesn't list before registering them anywhere
+        if not await self._is_trading_pair_supported(connector, trading_pair):
+            logger.error(
+                f"Trading pair {trading_pair} is not listed on {connector_name} - "
+                f"refusing to register it (check the quote asset)"
+            )
+            return False
 
         # For data connectors, ensure network is started
         if connector_name in self._data_connectors:
@@ -454,10 +534,12 @@ class UnifiedConnectorService:
                 logger.error(f"Fallback order book initialization failed: {e}")
 
             logger.error(f"Failed to add {trading_pair} to order book tracker")
+            self._purge_trading_pair_registration(connector, trading_pair)
             return False
 
         except Exception as e:
             logger.error(f"Error adding trading pair {trading_pair}: {e}", exc_info=True)
+            self._purge_trading_pair_registration(connector, trading_pair)
             return False
 
     async def remove_trading_pair(
@@ -514,9 +596,16 @@ class UnifiedConnectorService:
             tracker = connector.order_book_tracker
             if trading_pair in tracker.order_books:
                 del tracker.order_books[trading_pair]
-                if trading_pair in tracker._trading_pairs:
-                    tracker._trading_pairs.remove(trading_pair)
+                self._purge_trading_pair_registration(connector, trading_pair)
                 logger.info(f"Removed trading pair {trading_pair} via manual fallback")
+                return True
+
+            # No order book, but the pair may still be registered - a pair stuck in
+            # the subscription list with no order book is exactly what breaks the
+            # WebSocket loop, so unregister it anyway.
+            if trading_pair in getattr(tracker, "_trading_pairs", []):
+                self._purge_trading_pair_registration(connector, trading_pair)
+                logger.info(f"Unregistered untracked trading pair {trading_pair}")
                 return True
 
             logger.warning(f"Trading pair {trading_pair} not found")
@@ -663,8 +752,7 @@ class UnifiedConnectorService:
             )
 
         conn_setting = self._conn_settings[connector_name]
-        # Pass account_name so BackendAPISecurity looks up the right per-account credential
-        keys = BackendAPISecurity.api_keys(connector_name, account_name=account_name)
+        keys = BackendAPISecurity.api_keys(connector_name)
 
         init_params = conn_setting.conn_init_parameters(
             trading_pairs=[],
@@ -679,7 +767,7 @@ class UnifiedConnectorService:
         """Create a non-authenticated data connector."""
         conn_setting = self._conn_settings.get(connector_name)
         if not conn_setting:
-            raise ValueError(f"Connector {connector_name} not found")
+            raise UnknownConnectorError(f"Connector {connector_name} not found")
 
         # Get config keys but don't use real API keys
         connector_config = AllConnectorSettings.get_connector_config_keys(connector_name)
@@ -1273,9 +1361,40 @@ class UnifiedConnectorService:
             field_info = {"type": type_name, "required": field.is_required()}
             if allowed_values is not None:
                 field_info["allowed_values"] = allowed_values
+
+            prompt = UnifiedConnectorService._resolve_field_prompt(
+                field, connector_config.hb_config
+            )
+            if prompt is not None:
+                field_info["prompt"] = prompt
+
             fields_info[key] = field_info
 
         return fields_info
+
+    @staticmethod
+    def _resolve_field_prompt(field, config_map) -> Optional[str]:
+        """Resolve the Hummingbot prompt of a config field, if it defines one.
+
+        Prompts are stored in ``json_schema_extra`` either as a plain string or as
+        a callable taking the config map, so callables are evaluated here.
+        """
+        extra = field.json_schema_extra
+        if not isinstance(extra, dict):
+            return None
+
+        prompt = extra.get("prompt")
+        if prompt is None:
+            return None
+
+        if callable(prompt):
+            try:
+                prompt = prompt(config_map)
+            except Exception as e:
+                logger.debug(f"Could not resolve prompt for config field: {e}")
+                return None
+
+        return str(prompt) if prompt is not None else None
 
     # =========================================================================
     # Cleanup

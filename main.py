@@ -6,7 +6,6 @@ from urllib.parse import urlparse
 
 import logfire
 from dotenv import load_dotenv
-from docker.errors import DockerException
 
 # Apply the patch before importing hummingbot components
 from hummingbot.client.config import config_helpers
@@ -32,6 +31,7 @@ config_helpers.save_to_yml = patched_save_to_yml
 from fastapi import Depends, FastAPI, HTTPException, Request, status  # noqa: E402
 from fastapi.exceptions import RequestValidationError  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi.middleware.gzip import GZipMiddleware  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 from fastapi.security import HTTPBasic, HTTPBasicCredentials  # noqa: E402
 from hummingbot.client.config.client_config_map import GatewayConfigMap  # noqa: E402
@@ -50,6 +50,7 @@ from routers import (  # noqa: E402
     docker,
     executors,
     gateway,
+    gateway_amm,
     gateway_clmm,
     gateway_swap,
     market_data,
@@ -73,6 +74,7 @@ from services.trading_service import TradingService  # noqa: E402
 from services.unified_connector_service import UnifiedConnectorService  # noqa: E402
 from services.websocket_manager import WebSocketManager  # noqa: E402
 from utils.bot_archiver import BotArchiver  # noqa: E402
+from utils.core_compatibility import require_core_surface  # noqa: E402
 from utils.security import BackendAPISecurity  # noqa: E402
 
 # Set up logging configuration
@@ -98,6 +100,12 @@ async def lifespan(app: FastAPI):
     Lifespan context manager for the FastAPI application.
     Handles startup and shutdown events.
     """
+    # The installed core is unpinned (see environment.yml), so check it carries the
+    # fields this API reads before anything reads them — the read path substitutes
+    # zeros for a missing attribute and logs at DEBUG, which turns a wrong install
+    # into silently zeroed accounting rather than a failure.
+    require_core_surface()
+
     # SEC-018: warn loudly if USERNAME/PASSWORD/CONFIG_PASSWORD are still the insecure defaults
     warn_if_insecure_security_defaults(settings.security)
 
@@ -112,25 +120,52 @@ async def lifespan(app: FastAPI):
     # 1. Infrastructure Setup
     # =========================================================================
 
+    # Initialize the secrets manager and log the master account in BEFORE any Gateway
+    # client exists: hummingbot's GatewayHttpClient decrypts its mTLS client key with
+    # Security.secrets_manager.password, which stays None until a login. Logging in
+    # here (instead of lazily on first connector creation) means the status monitor's
+    # very first ping can never hit an uninitialized Security.
+    secrets_manager = ETHKeyFileSecretManger(password=settings.security.config_password)
+    if not BackendAPISecurity.login_account(account_name="master_account", secrets_manager=secrets_manager):
+        raise RuntimeError(
+            "CONFIG_PASSWORD does not match the stored password verification file at "
+            f"bots/{settings.app.password_verification_path}"
+        )
+
     # Initialize GatewayHttpClient singleton
+    from utils.gateway_certs import ensure_gateway_certs
     parsed_gateway_url = urlparse(settings.gateway.url)
     gateway_use_ssl = parsed_gateway_url.scheme == "https"
     if gateway_use_ssl:
-        # SEC-048: the in-process GatewayHttpClient reads its client certs only from
-        # root_path()/certs. Mirror the shared cert set there if the Gateway was already
-        # started in a previous run (no-op when certs haven't been generated yet).
-        from utils.gateway_certs import sync_client_certs_to_root
-        sync_client_certs_to_root()
+        # SEC-048: generate the shared mTLS cert set up front (idempotent; an existing CA is
+        # reused untouched) and mirror the client certs into root_path()/certs, the only place
+        # hummingbot's in-process GatewayHttpClient looks. Doing this at startup rather than
+        # lazily on Gateway start means the client can always build its SSL context — a missing
+        # ca_cert.pem used to raise FileNotFoundError on every single request.
+        try:
+            ensure_gateway_certs(settings.security.config_password)
+        except Exception as e:
+            # Non-fatal: the API must boot even if the cert dir isn't writable.
+            logging.warning(f"Could not prepare Gateway mTLS certs: {e}")
     gateway_config = GatewayConfigMap(
         gateway_api_host=parsed_gateway_url.hostname or "localhost",
         gateway_api_port=str(parsed_gateway_url.port or 15888),
         gateway_use_ssl=gateway_use_ssl
     )
     GatewayHttpClient.get_instance(gateway_config)
+    # Start the Gateway status monitor so Gateway's network connectors (e.g.
+    # 'solana-mainnet-beta', and any newly added chain like 'ethereum-unichain') are
+    # discovered from /config/chains and registered in AllConnectorSettings. Without
+    # it, a Gateway network only lands in AllConnectorSettings lazily, when a connector
+    # for it is first constructed; the monitor makes new chains enumerable without
+    # first deploying a bot on them, and picks them up when Gateway comes online later.
+    # The monitor polls every 2s and logs loudly on every failure, so it is only started
+    # once there is a Gateway to poll — see the gateway_service block below, which has the
+    # Docker client needed to check. GatewayService.start() starts it when the Gateway
+    # comes up later.
     logging.info(f"Initialized GatewayHttpClient with URL: {settings.gateway.url}")
 
-    # Initialize secrets manager and database
-    secrets_manager = ETHKeyFileSecretManger(password=settings.security.config_password)
+    # Initialize database
     db_manager = AsyncDatabaseManager(settings.database.url)
     await db_manager.create_tables()
     logging.info("Database initialized")
@@ -172,6 +207,8 @@ async def lifespan(app: FastAPI):
         cleanup_interval=settings.market_data.cleanup_interval,
         feed_timeout=settings.market_data.feed_timeout,
         ticker_update_interval=settings.market_data.ticker_update_interval,
+        ticker_max_age=settings.market_data.ticker_max_age,
+        ticker_subscription_ttl=settings.market_data.ticker_subscription_ttl,
     )
     # Connector trade-volume telemetry resolves rates through the ticker pool instead of the
     # legacy RateOracle singleton.
@@ -228,29 +265,33 @@ async def lifespan(app: FastAPI):
 
     backtesting_service = BacktestingService()
     docker_service = DockerService()
-    # Optional: this box does not mount /var/run/docker.sock into this container
-    # (see docker-compose.yml SECURITY note). Gateway container management is
-    # unused by the DCA/martingale executor workflow — degrade gracefully instead
-    # of crashing app startup when Docker is unreachable.
-    try:
-        gateway_service = GatewayService()
-    except DockerException as e:
-        logging.warning(
-            f"Docker socket not available — Gateway container management is disabled. "
-            f"Executor-based trading (dca_executor, martingale) is unaffected. Error: {e}"
-        )
-        gateway_service = None
+    gateway_service = GatewayService()
     # If a secured Gateway is already running but this API lost the shared mTLS certs (e.g. the
     # API container was recreated without the persisted bots/ mount), regenerate the cert set and
     # restart the Gateway so it loads a matching server cert. Non-fatal: the API must still boot
     # even when Docker is unavailable or the Gateway is simply not running.
-    if gateway_use_ssl and gateway_service is not None:
+    if gateway_use_ssl:
         try:
             reconcile = gateway_service.reconcile_certs()
             if reconcile.get("action") != "none":
                 logging.info(f"Gateway cert reconciliation: {reconcile.get('message')}")
         except Exception as e:
             logging.warning(f"Gateway cert reconciliation skipped: {e}")
+
+    # Start the Gateway status monitor only when there is a Gateway to poll. Gating on the
+    # container itself (rather than on cert presence, which is now always true) keeps the 2s
+    # poll loop from spamming errors for the many deployments that never run a Gateway.
+    # Plain-HTTP setups may point at a Gateway this API doesn't manage, so keep polling there.
+    try:
+        gateway_is_running = gateway_service.is_running()
+    except Exception as e:
+        logging.warning(f"Could not determine Gateway container state: {e}")
+        gateway_is_running = False
+    if not gateway_use_ssl or gateway_is_running:
+        GatewayHttpClient.get_instance().start_monitor()
+    else:
+        logging.info("Gateway container not running; status monitor deferred until it is started")
+
     bot_archiver = BotArchiver(
         settings.aws.api_key,
         settings.aws.secret_key,
@@ -321,6 +362,7 @@ async def lifespan(app: FastAPI):
     await executor_service.stop()
     market_data_service.stop()
     await connector_service.stop_all()
+    GatewayHttpClient.get_instance().stop_monitor()
     docker_service.cleanup()
     await db_manager.close()
 
@@ -346,6 +388,10 @@ app.add_middleware(
     allow_methods=settings.cors.allow_methods,
     allow_headers=settings.cors.allow_headers,
 )
+
+# Compress responses for clients that send Accept-Encoding: gzip. These payloads are highly
+# repetitive JSON and compress ~14x; small responses are left alone via minimum_size.
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
 @app.exception_handler(RequestValidationError)
@@ -409,6 +455,7 @@ app.include_router(portfolio.router, dependencies=[Depends(auth_user)])
 app.include_router(trading.router, dependencies=[Depends(auth_user)])
 app.include_router(gateway_swap.router, dependencies=[Depends(auth_user)])
 app.include_router(gateway_clmm.router, dependencies=[Depends(auth_user)])
+app.include_router(gateway_amm.router, dependencies=[Depends(auth_user)])
 app.include_router(bot_orchestration.router, dependencies=[Depends(auth_user)])
 app.include_router(controllers.router, dependencies=[Depends(auth_user)])
 app.include_router(scripts.router, dependencies=[Depends(auth_user)])

@@ -1,82 +1,44 @@
 services:
   hummingbot-api:
     container_name: hummingbot-api
+    # OURS: locally-built image, not upstream's published one. The Dockerfile COPYs
+    # our patches in (bybit_perpetual_derivative PnL fix, martingale_executor module +
+    # its Literal registration, hyperliquid builder-fee disable, non-root hbapi user).
     image: hummingbot-api-local:patched
-    # FIX (2026-08-05): this service had NO restart policy while postgres/emqx below
-    # both have restart: unless-stopped. A hard crash (segfault, exit 139) on
-    # 2026-08-04 23:59 left the container dead for 8+ hours with nothing to bring
-    # it back — hb-trading-loop-watcher correctly detected the outage but had no API
-    # to redeploy against, so a TP fill during the outage left bot_2 flat with no
-    # executor to redeploy a fresh cycle until this was caught manually.
     restart: unless-stopped
-    # FIX (2026-08-05): enable core dumps for this container so a future segfault
-    # (like the exit-139 crash on 2026-08-04 23:59) leaves an analyzable core file
-    # instead of nothing. Requires host-level kernel.core_pattern to point at a
-    # plain file/pipe (set in /etc/sysctl.d/60-docker-coredump.conf, root-only
-    # /var/crash/docker-cores/ dir) — apport's default pattern fails to resolve
-    # the crashed process's path once the container's mount namespace tears down.
-    # SECURITY: this process holds decrypted HL/Bybit private keys in memory —
-    # a core dump is a full memory snapshot, so treat any generated file as a
-    # secret: pull the backtrace, then delete it. Dump dir is root-only, not
-    # readable by the hermes account.
+    # OURS: uvloop 0.22.1 segfaults under connection churn (MagicSack/uvloop#706).
+    # Force the stock asyncio loop. Overrides the image's default entrypoint.
+    entrypoint: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--loop", "asyncio"]
+    # OURS: allow core dumps so a future segfault leaves something to debug.
     ulimits:
       core: -1
-    # FIX (2026-08-20): run uvicorn on the stock asyncio loop instead of uvloop.
-    # Root cause of the recurring segfaults (Jul 27, Aug 5 01:41 UTC, Aug 20):
-    # uvloop 0.22.1 has an open upstream segfault bug (MagicStack/uvloop#706) in
-    # its C-level handle cleanup (uv_close_handle_cb during uv__run_closing_handles).
-    # Core dump core-uvicorn-1-1787190015 confirmed: SIGSEGV -> abort() in libc with
-    # uvloop/loop.cpython-312 on the stack. The watchers' constant WS/HTTP connection
-    # churn is the trigger. Upstream reporter confirms --loop asyncio eliminates it.
-    entrypoint: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--loop", "asyncio"]
     ports:
-      - "8000:8000"
+      # SEC: loopback by default — this API holds exchange credentials and can move funds,
+      # and it was being scanned by external hosts when published on 0.0.0.0. Set API_BIND
+      # in .env to widen it deliberately, and prefer a specific interface over 0.0.0.0:
+      # with the Tailscale overlay, API_BIND=<tailscale-ip> keeps MagicDNS working without
+      # offering the API to the public internet.
+      - "${API_BIND:-127.0.0.1}:8000:8000"
     volumes:
       - ./bots:/hummingbot-api/bots
-      # NO-REBUILD PATCH MECHANISM (2026-08-24): bind-mount the two files
-      # patched tonight directly over their container paths. This overlays
-      # at CONTAINER START, not image build — edit the host file + `docker
-      # compose restart hummingbot-api`, no `docker build` needed, ever.
-      # Crucially, it also survives an image UPGRADE: if the base
-      # environment.yml pulls a newer hummingbot/hummingbot-api release with
-      # a different bybit_perpetual_derivative.py or perpetual_trading_service.py
-      # inside, this mount still wins at that same path — you don't silently
-      # lose the fix to a rebuild. (The Dockerfile COPY steps for these same
-      # two files are LEFT IN PLACE as a second layer: they make `patches/`
-      # the source of truth even for a from-scratch rebuild with no compose
-      # file involved, e.g. a fresh `docker build` on another host. Belt and
-      # suspenders — the volume mount is what makes local edits reload
-      # without a rebuild; the COPY is what makes the image self-contained.)
+      # SECURITY (OURS): docker.sock mount deliberately DISABLED — it grants
+      # root-on-host to this container (attacker vector confirmed in the
+      # 2026-06-30 breach). Upstream ships it enabled for the /docker/* container
+      # management + BotsOrchestrator endpoints, which the martingale/DCA-executor
+      # workflow does not use. Re-enable only after re-assessing that risk.
+      # - /var/run/docker.sock:/var/run/docker.sock
+      # OURS: bind-mount patched sources so fixes deploy without an image rebuild.
+      # Keep in sync with the COPY lines in Dockerfile.
       - ./patches/bybit_perpetual_derivative.py:/opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/connector/derivative/bybit_perpetual/bybit_perpetual_derivative.py:ro
       - ./services/perpetual_trading_service.py:/hummingbot-api/services/perpetual_trading_service.py:ro
-      # 2026-08-26: accounts_service.py patched to register a trading pair with
-      # the connector (connector.add_trading_pair()) before placing an order for
-      # it, if not already known — closes the same rate-limiter NoneType-weight
-      # crash for the order-placement path (bybit_perpetual_derivative.py above
-      # only covers start_network()/dynamic add, not place_trade()'s call site).
       - ./services/accounts_service.py:/hummingbot-api/services/accounts_service.py:ro
-      # 2026-09-03: MEMORY LEAK FIX. market_data_service.py + ticker_sources.py
-      # clear exception __traceback__ on the ticker-collection path. The bybit
-      # ticker fetch fans out 834 per-pair requests against a much lower rate
-      # limit, so it times out every cycle; the retained TimeoutError traceback
-      # pinned all 834 finished coroutines + their Ticker/TradingRule locals,
-      # every 30s, forever -> 5.1GB RSS / 9.2M objects over 7 days.
       - ./services/market_data_service.py:/hummingbot-api/services/market_data_service.py:ro
       - ./services/ticker_sources.py:/hummingbot-api/services/ticker_sources.py:ro
-      # 2026-09-03: WS ORPHAN-LOOP FIX. The executor push loops caught bare
-      # `except Exception`, which swallowed client-disconnect errors and left the
-      # loop polling a dead socket forever (verified: task never exited, kept
-      # polling the service). Now disconnects end the loop while transient errors
-      # still retry. websocket_manager.py additionally learns uvicorn's
-      # ClientDisconnected (an OSError subclass) which its handler was missing.
       - ./services/executor_ws_manager.py:/hummingbot-api/services/executor_ws_manager.py:ro
       - ./services/websocket_manager.py:/hummingbot-api/services/websocket_manager.py:ro
-      # SECURITY: docker.sock mount disabled — grants root-on-host to this container
-      # (attacker vector confirmed in the 2026-06-30 breach). Only needed for the
-      # /docker/* container-management + BotsOrchestrator endpoints, which the
-      # martingale/DCA-executor workflow does not use. Re-enable only if you need
-      # those endpoints, and only after re-assessing the risk.
-      # - /var/run/docker.sock:/var/run/docker.sock
+      - ./routers/trading.py:/hummingbot-api/routers/trading.py:ro
+      - ./routers/rate_oracle.py:/hummingbot-api/routers/rate_oracle.py:ro
+      - ./models/rate_oracle.py:/hummingbot-api/models/rate_oracle.py:ro
       # Host metrics: mount the host's /proc read-only so the /system/resources
       # route reports HOST CPU/RAM/load instead of the container's.
       - /proc:/host/proc:ro
@@ -122,18 +84,43 @@ services:
       - EMQX_CLUSTER__DISCOVERY_STRATEGY=static
       - EMQX_CLUSTER__STATIC__SEEDS=[emqx@node1.emqx.local]
       - EMQX_LOADED_PLUGINS="emqx_recon,emqx_retainer,emqx_management,emqx_dashboard"
+      # SEC: require username/password on every MQTT connection. EMQX ships with
+      # `authentication = []` (anonymous allowed), which let anyone able to reach 1883
+      # subscribe to `hbot/#` and publish `hbot/<instance_id>/stop` to halt a live bot.
+      # Users are seeded from the bootstrap file generated by `make emqx-auth` out of
+      # BROKER_USERNAME/BROKER_PASSWORD in .env.
+      - EMQX_AUTHENTICATION__1__MECHANISM=password_based
+      - EMQX_AUTHENTICATION__1__BACKEND=built_in_database
+      - EMQX_AUTHENTICATION__1__USER_ID_TYPE=username
+      - EMQX_AUTHENTICATION__1__BOOTSTRAP_FILE=/opt/emqx/etc/auth-bootstrap.csv
+      - EMQX_AUTHENTICATION__1__BOOTSTRAP_TYPE=plain
+      # Dashboard admin password (default is the well-known admin/public). Deliberately
+      # NOT BROKER_PASSWORD: that credential is handed to every bot instance's
+      # conf_client.yml, and the dashboard grants full broker admin (rules, connectors),
+      # not just the scoped MQTT access BROKER_PASSWORD is meant for.
+      - EMQX_DASHBOARD__DEFAULT_PASSWORD=${BROKER_DASHBOARD_PASSWORD:-password}
+      # SEC: deny topics no rule matches. Stock EMQX is no_match=allow with an ACL
+      # ending in `{allow, all}`, so authentication alone still let any client read
+      # `hbot/#` — every bot's orders, fills and balances. See emqx/acl.conf.
+      - EMQX_AUTHORIZATION__NO_MATCH=deny
     volumes:
       - emqx-data:/opt/emqx/data
       - emqx-log:/opt/emqx/log
       - emqx-etc:/opt/emqx/etc
+      # Generated by `make emqx-auth`; gitignored because it holds the broker password.
+      - ./.emqx/auth-bootstrap.csv:/opt/emqx/etc/auth-bootstrap.csv:ro
+      # Deny-by-default ACL, replacing the stock `{allow, all}` one.
+      - ./emqx/acl.conf:/opt/emqx/etc/acl.conf:ro
     ports:
-      - "1883:1883"  # mqtt:tcp
-      - "8883:8883"  # mqtt:tcp:ssl
-      - "8083:8083"  # mqtt:ws
-      - "8084:8084"  # mqtt:ws:ssl
-      - "8081:8081"  # http:management
-      - "18083:18083"  # http:dashboard
-      - "61613:61613"  # web-stomp gateway
+      # SEC: loopback-only. Bot containers run with network_mode="host" and reach the
+      # broker at 127.0.0.1:1883; hummingbot-api reaches it in-network as emqx:1883.
+      # Neither path needs the broker published on a routable interface — and with the
+      # Tailscale overlay in play, 0.0.0.0 meant "reachable from the whole tailnet".
+      - "127.0.0.1:1883:1883"  # mqtt:tcp
+      - "127.0.0.1:18083:18083"  # http:dashboard
+      # 8883 (mqtt:ssl), 8083/8084 (mqtt:ws), 8081 (http:management) and 61613 (web-stomp)
+      # are not used by this project — conf_client.yml sets mqtt_ssl: false and the API
+      # speaks plain TCP MQTT. Left unpublished to keep the attack surface minimal.
     networks:
       emqx-bridge:
         aliases:
@@ -158,8 +145,12 @@ services:
       - postgres-data:/var/lib/postgresql/data
       # Init script as safety net - only runs on first initialization
       - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    # Loopback-only: only the hummingbot-api container talks to postgres,
+    # and it does so over the emqx-bridge docker network, not this port.
     ports:
-      - "5432:5432"
+      # SEC: loopback by default. Only `make run` (source mode, uvicorn on the host) needs
+      # this published at all; the containerised API reaches Postgres in-network.
+      - "${DB_BIND:-127.0.0.1}:5432:5432"
     networks:
       - emqx-bridge
     healthcheck:

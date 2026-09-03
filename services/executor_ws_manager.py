@@ -20,17 +20,18 @@ try:  # uvicorn raises this from the sansio websocket impl on a dead client
 except ImportError:  # pragma: no cover - uvicorn versions without this symbol
     _ClientDisconnected = ConnectionError  # type: ignore[misc,assignment]
 
-# BUGFIX (2026-09-03): every push loop below caught bare `except Exception`, which
-# swallowed client-disconnect errors and left the loop polling forever against a
-# dead socket. The task then only ever died via remove_connection(). Reproduced:
-# after the client vanished the loop kept polling the service 90 times/sec-equivalent
-# and never exited (task.done() == False). These are the disconnect signals that must
-# terminate a push loop instead of being logged and retried.
+# BUGFIX (2026-09-03, ours - not upstream): every push loop below caught bare
+# `except Exception`, which swallowed client-disconnect errors and left the loop
+# polling forever against a dead socket. The task then only ever died via
+# remove_connection(). Verified: after the client vanished the loop kept polling
+# and never exited (task.done() == False); with this fix it exits on the first
+# failed send while transient errors still retry.
 _DISCONNECT_ERRORS = (WebSocketDisconnect, _ClientDisconnected, RuntimeError, ConnectionError)
 
+from services.bots_orchestrator import BotsOrchestrator
 from services.executor_service import ExecutorService
 from services.market_data_service import MarketDataService
-from services.bots_orchestrator import BotsOrchestrator
+from utils.trading_pair import InvalidTradingPair, split_trading_pair
 
 logger = logging.getLogger(__name__)
 
@@ -402,9 +403,13 @@ class ExecutorWebSocketManager:
 
                     for p in positions:
                         unrealized_pnl = None
-                        parts = p.trading_pair.split("-")
-                        if len(parts) == 2:
-                            base, quote = parts
+                        # See routers/executors.py: a hyphenated base symbol failed the
+                        # old length check and dropped the PnL without saying so.
+                        try:
+                            base, quote = split_trading_pair(p.trading_pair)
+                        except InvalidTradingPair:
+                            base = quote = None
+                        if base and quote:
                             rate = self._market_data_service.get_rate(base, quote)
                             if rate is not None:
                                 unrealized_pnl = float(p.get_unrealized_pnl(rate))

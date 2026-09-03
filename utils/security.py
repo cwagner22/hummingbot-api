@@ -1,5 +1,4 @@
 from pathlib import Path
-from typing import Dict, Tuple
 
 from hummingbot.client.config.config_crypt import PASSWORD_VERIFICATION_WORD, BaseSecretsManager
 from hummingbot.client.config.config_helpers import (
@@ -17,15 +16,6 @@ from utils.hummingbot_api_config_adapter import HummingbotAPIConfigAdapter
 
 
 class BackendAPISecurity(Security):
-    # FIX (2026-06-13): Override _secure_configs with an (account_name, connector_name)
-    # keyed dict so that two accounts using the same connector (e.g. two Hyperliquid
-    # wallets) never share or overwrite each other's credentials.
-    # Upstream bug: hummingbot/client/config/security.py keys this dict by connector_name
-    # only, causing the last-loaded account to win for every subsequent order.
-    # PR/issue: untracked upstream as of 2026-06-13 — patch maintained here.
-    _secure_configs: Dict[Tuple[str, str], HummingbotAPIConfigAdapter] = {}
-    _current_account: str = "master_account"
-
     @classmethod
     def login_account(cls, account_name: str, secrets_manager: BaseSecretsManager) -> bool:
         if not cls.validate_password(secrets_manager):
@@ -39,25 +29,19 @@ class BackendAPISecurity(Security):
 
     @classmethod
     def decrypt_all(cls, account_name: str = "master_account"):
-        # Only clear credentials for THIS account, not all accounts.
-        # This prevents concurrent executors from wiping each other's creds.
-        keys_to_remove = [k for k in cls._secure_configs if k[0] == account_name]
-        for k in keys_to_remove:
-            del cls._secure_configs[k]
-        cls._current_account = account_name
+        cls._secure_configs.clear()
         cls._decryption_done.clear()
         encrypted_files = [file for file in fs_util.list_files(directory=f"credentials/{account_name}/connectors") if
                            file.endswith(".yml")]
         for file in encrypted_files:
             path = Path(fs_util.base_path + f"/credentials/{account_name}/connectors/" + file)
-            cls.decrypt_connector_config(path, account_name=account_name)
+            cls.decrypt_connector_config(path)
         cls._decryption_done.set()
 
     @classmethod
-    def decrypt_connector_config(cls, file_path: Path, account_name: str = None):
+    def decrypt_connector_config(cls, file_path: Path):
         connector_name = connector_name_from_file(file_path)
-        acct = account_name or cls._current_account
-        cls._secure_configs[(acct, connector_name)] = cls.load_connector_config_map_from_file(file_path)
+        cls._secure_configs[connector_name] = cls.load_connector_config_map_from_file(file_path)
 
     @classmethod
     def load_connector_config_map_from_file(cls, yml_path: Path) -> HummingbotAPIConfigAdapter:
@@ -75,29 +59,7 @@ class BackendAPISecurity(Security):
         cm_yml_str = connector_config.generate_yml_output_str_with_comments()
         fs_util.ensure_file_and_dump_text(str(file_path), cm_yml_str)
         update_connector_hb_config(connector_config)
-        cls._secure_configs[(account_name, connector_name)] = connector_config
-
-    @classmethod
-    def api_keys(cls, connector_name: str, account_name: str = None) -> dict:
-        """Return API keys for the given connector, scoped to account_name."""
-        from hummingbot.client.config.config_helpers import api_keys_from_connector_config_map
-        acct = account_name or cls._current_account
-        config = cls._secure_configs.get((acct, connector_name))
-        if config is None:
-            # Fallback: try any account that has this connector loaded
-            for (a, c), cfg in cls._secure_configs.items():
-                if c == connector_name:
-                    config = cfg
-                    break
-        if config is None:
-            return {}
-        return api_keys_from_connector_config_map(config)
-
-    @classmethod
-    def decrypted_value(cls, key: str, account_name: str = None):
-        """Return decrypted config for connector key, scoped to account_name."""
-        acct = account_name or cls._current_account
-        return cls._secure_configs.get((acct, key), None)
+        cls._secure_configs[connector_name] = connector_config
 
     @staticmethod
     def new_password_required() -> bool:
