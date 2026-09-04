@@ -1,5 +1,6 @@
 import logging
 import math
+import time
 from decimal import Decimal
 from typing import Dict, List, Optional
 
@@ -625,6 +626,160 @@ async def get_order_fills(
         raise
     except Exception as e:
         logger.exception("get_order_fills failed for %s", request.exchange_order_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)
+        )
+
+
+class CancelByExchangeIdRequest(BaseModel):
+    """Cancel an order the connector never tracked, by its venue order id."""
+
+    account_name: str
+    connector_name: str
+    trading_pair: str
+    exchange_order_id: str
+
+
+@router.post("/orders/cancel-by-exchange-id")
+async def cancel_order_by_exchange_id(
+    request: CancelByExchangeIdRequest,
+    connector_service=Depends(get_connector_service),
+):
+    """Cancel an order by its EXCHANGE order id, bypassing the in-flight tracker.
+
+    WHY THIS EXISTS (2026-09-04)
+    ----------------------------
+    The existing cancel route,
+    POST /trading/{account}/{connector}/orders/{client_order_id}/cancel, starts
+    with `if client_order_id not in connector.in_flight_orders` and 404s
+    otherwise. Any order placed outside this API -- on the exchange's own UI,
+    or by a process that has since restarted -- has no client order id here and
+    can never be cancelled through it.
+
+    Same shape as /trading/orders/fills: use the connector's OWN authenticated
+    session, so no API keys or wallet addresses are needed by the caller.
+
+    MUTATING. Unlike the fills endpoint this cancels a real order, so it
+    verifies the order exists on the venue first and returns what it cancelled.
+
+    Currently implemented for Hyperliquid (perp + spot), whose exchange API
+    accepts a bare `oid`. Other connectors 501 rather than silently no-op.
+    """
+    try:
+        connector = await connector_service.get_trading_connector(
+            request.account_name, request.connector_name
+        )
+        if connector is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No connector for {request.account_name}/{request.connector_name}",
+            )
+
+        name = (request.connector_name or "").lower()
+        if "hyperliquid" not in name:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail=f"cancel-by-exchange-id not implemented for {request.connector_name}",
+            )
+
+        address = getattr(connector, "hyperliquid_perpetual_address", None) or getattr(
+            connector, "hyperliquid_address", None
+        )
+        if not address:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="connector has no hyperliquid address configured",
+            )
+
+        from hummingbot.connector.derivative.hyperliquid_perpetual import (
+            hyperliquid_perpetual_constants as hl_constants,
+        )
+        from hummingbot.core.web_assistant.connections.data_types import RESTMethod
+
+        target = str(request.exchange_order_id)
+
+        # Confirm the order is actually resting before sending a cancel, so a
+        # typo'd id fails loudly instead of returning a vague venue error.
+        open_orders = await connector._api_post(
+            path_url=hl_constants.ACCOUNT_TRADE_LIST_URL,
+            data={"type": "openOrders", "user": address},
+        )
+        match = next(
+            (o for o in (open_orders or []) if str(o.get("oid")) == target), None
+        )
+        if match is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"order {target} is not resting on the venue for this account",
+            )
+
+        symbol = await connector.exchange_symbol_associated_to_pair(
+            trading_pair=request.trading_pair
+        )
+        asset = connector.coin_to_asset[symbol]
+
+        # HL's exchange API supports cancel-by-oid ({"type": "cancel",
+        # "cancels": [{"a": asset, "o": oid}]}), but the connector's auth layer
+        # cannot express it: add_auth_to_params_post() intercepts
+        # type == "cancel" and _sign_cancel_params() hardcodes
+        # {"type": "cancelByCloid", "cancels": [params["cancels"]]}, so any oid
+        # payload is rewritten into a cloid one before signing. That is the
+        # real reason untracked orders cannot be cancelled through this API.
+        #
+        # So sign the action directly with the connector's own wallet, reusing
+        # its sign_l1_action(). Still no external credentials.
+        auth = connector._auth
+        order_action = {
+            "type": "cancel",
+            "cancels": [{"a": int(asset), "o": int(target)}],
+        }
+        nonce = int(time.time() * 1e3)
+        signature = auth.sign_l1_action(
+            auth.wallet,
+            order_action,
+            auth._vault_address,
+            nonce,
+            hl_constants.PERPETUAL_BASE_URL in hl_constants.PERPETUAL_BASE_URL,
+        )
+        payload = {
+            "action": order_action,
+            "nonce": nonce,
+            "signature": signature,
+            "vaultAddress": auth._vault_address,
+        }
+
+        rest = await connector._web_assistants_factory.get_rest_assistant()
+        result = await rest.execute_request(
+            url=hl_constants.PERPETUAL_BASE_URL + hl_constants.CANCEL_ORDER_URL,
+            data=payload,
+            method=RESTMethod.POST,
+            throttler_limit_id=hl_constants.CANCEL_ORDER_URL,
+        )
+
+        statuses = (
+            (result or {}).get("response", {}).get("data", {}).get("statuses", [])
+        )
+        ok = bool(statuses) and "error" not in str(statuses[0]).lower()
+        if not ok:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"venue rejected cancel for {target}: {statuses}",
+            )
+
+        return {
+            "cancelled": True,
+            "exchange_order_id": target,
+            "trading_pair": request.trading_pair,
+            "size": match.get("sz"),
+            "price": match.get("limitPx"),
+            "venue_response": statuses,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception(
+            "cancel_order_by_exchange_id failed for %s", request.exchange_order_id
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)
         )
