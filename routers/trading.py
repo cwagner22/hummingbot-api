@@ -1,5 +1,6 @@
 import logging
 import math
+from decimal import Decimal
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -428,6 +429,125 @@ async def get_trades(
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching trades: {str(e)}")
+
+
+class OrderFillsRequest(BaseModel):
+    """One order to fetch venue-side fills for."""
+
+    account_name: str
+    connector_name: str
+    trading_pair: str
+    exchange_order_id: str
+    client_order_id: Optional[str] = None
+
+
+@router.post("/orders/fills")
+async def get_order_fills(
+    request: OrderFillsRequest,
+    connector_service=Depends(get_connector_service),
+):
+    """Fetch fills for ONE order straight from the EXCHANGE, not the local DB.
+
+    WHY THIS EXISTS (2026-09-03)
+    ----------------------------
+    Every other order/trade route here reads the local Postgres journal written
+    by OrdersRecorder. That journal can be WRONG: on 2026-09-02/03 it recorded
+    12 of 16 filled BTC entry orders with a bad `filled_amount` -- several
+    marked FILLED with 0.0 -- while the venue confirmed the fills. The
+    per-order totals summed to 0.23835 against a real 0.94513 on Hyperliquid,
+    hiding 0.70678 BTC (~$57k) from the strategy's exit sizing, so a TP sized
+    for 0.238 closed a quarter of a 0.945 position. /trading/trades was wrong
+    too (0.54321), so no local source could be trusted.
+
+    Connectors already hold authenticated fill APIs -- Bybit's
+    USER_TRADE_RECORDS, Hyperliquid's userFills -- via
+    `_all_trade_updates_for_order()`, declared on ExchangePyBase and
+    implemented per venue. Nothing exposed it over HTTP (verified against this
+    fork AND upstream 8b2ba429). This closes that gap.
+
+    Venue-agnostic by construction: it calls the connector's own method, so it
+    works for any exchange with credentials configured, using those credentials
+    rather than needing a public wallet address.
+
+    READ-ONLY: fetches fill records; places, cancels and modifies nothing.
+
+    Args:
+        request: account/connector/pair plus the venue's exchange_order_id
+                 (the only field the connector implementations actually read,
+                 alongside trading_pair).
+
+    Returns:
+        {"fills": [...], "total_filled": float, "source": "exchange"}
+        `total_filled` is the sum callers should trust over the DB's
+        filled_amount.
+    """
+    try:
+        connector = await connector_service.get_trading_connector(
+            request.account_name, request.connector_name
+        )
+        if connector is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No connector for {request.account_name}/{request.connector_name}",
+            )
+
+        if not hasattr(connector, "_all_trade_updates_for_order"):
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail=f"{request.connector_name} exposes no per-order fill API",
+            )
+
+        # A minimal in-flight order stub: the implementations read only
+        # exchange_order_id and trading_pair (verified in bybit_perpetual and
+        # hyperliquid_perpetual). Building one avoids requiring the order to
+        # still be live in the connector's tracker -- these are historical.
+        from hummingbot.core.data_type.common import OrderType, TradeType
+        from hummingbot.core.data_type.in_flight_order import InFlightOrder
+
+        stub = InFlightOrder(
+            client_order_id=request.client_order_id or request.exchange_order_id,
+            trading_pair=request.trading_pair,
+            order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY,
+            amount=Decimal("0"),
+            creation_timestamp=0.0,
+            exchange_order_id=request.exchange_order_id,
+        )
+
+        trade_updates = await connector._all_trade_updates_for_order(order=stub)
+
+        fills = []
+        total = Decimal("0")
+        for tu in trade_updates or []:
+            amount = Decimal(str(getattr(tu, "fill_base_amount", 0) or 0))
+            total += abs(amount)
+            fills.append(
+                {
+                    "trade_id": getattr(tu, "trade_id", None),
+                    "exchange_order_id": getattr(tu, "exchange_order_id", None),
+                    "trading_pair": getattr(tu, "trading_pair", None),
+                    "fill_price": float(getattr(tu, "fill_price", 0) or 0),
+                    "fill_base_amount": float(amount),
+                    "fill_quote_amount": float(
+                        getattr(tu, "fill_quote_amount", 0) or 0
+                    ),
+                    "fill_timestamp": getattr(tu, "fill_timestamp", None),
+                }
+            )
+
+        return {
+            "fills": fills,
+            "total_filled": float(total),
+            "source": "exchange",
+            "exchange_order_id": request.exchange_order_id,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("get_order_fills failed for %s", request.exchange_order_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)
+        )
 
 
 @router.post("/{account_name}/{connector_name}/position-mode")
