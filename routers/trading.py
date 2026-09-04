@@ -431,6 +431,69 @@ async def get_trades(
         raise HTTPException(status_code=500, detail=f"Error fetching trades: {str(e)}")
 
 
+async def _raw_venue_fills(connector, request) -> Optional[dict]:
+    """Venue fill feed queried directly, filtered by exchange_order_id.
+
+    Fallback for connectors whose `_all_trade_updates_for_order` is a stub
+    (Hyperliquid) or whose fill processing depends on the order still being in
+    the live tracker. Uses the connector's own credentials/address, so callers
+    still need no wallet configuration.
+
+    Returns None when this connector has no known raw feed, so the caller can
+    fall through to the standard (possibly empty) result.
+    """
+    name = (request.connector_name or "").lower()
+    target = str(request.exchange_order_id)
+
+    if "hyperliquid" in name:
+        address = getattr(connector, "hyperliquid_perpetual_address", None) or getattr(
+            connector, "hyperliquid_address", None
+        )
+        if not address:
+            return None
+
+        from hummingbot.connector.derivative.hyperliquid_perpetual import (
+            hyperliquid_perpetual_constants as hl_constants,
+        )
+
+        raw = await connector._api_post(
+            path_url=hl_constants.ACCOUNT_TRADE_LIST_URL,
+            data={"type": hl_constants.TRADES_TYPE, "user": address},
+        )
+
+        fills = []
+        total = Decimal("0")
+        for f in raw or []:
+            if str(f.get("oid")) != target:
+                continue
+            amount = Decimal(str(f.get("sz") or 0))
+            total += abs(amount)
+            fills.append(
+                {
+                    "trade_id": str(f.get("tid")),
+                    "exchange_order_id": str(f.get("oid")),
+                    "client_order_id": f.get("cloid"),
+                    "trading_pair": request.trading_pair,
+                    "fill_price": float(f.get("px") or 0),
+                    "fill_base_amount": float(amount),
+                    "fill_quote_amount": float(amount) * float(f.get("px") or 0),
+                    "fill_timestamp": f.get("time"),
+                    "fee_paid": float(f.get("fee") or 0),
+                    "direction": f.get("dir"),
+                    "closed_pnl": f.get("closedPnl"),
+                }
+            )
+
+        return {
+            "fills": fills,
+            "total_filled": float(total),
+            "source": "exchange_raw",
+            "exchange_order_id": target,
+        }
+
+    return None
+
+
 class OrderFillsRequest(BaseModel):
     """One order to fetch venue-side fills for."""
 
@@ -515,6 +578,23 @@ async def get_order_fills(
         )
 
         trade_updates = await connector._all_trade_updates_for_order(order=stub)
+
+        # Hyperliquid's _all_trade_updates_for_order is a STUB ("# Use
+        # _update_trade_history instead" / pass -> None). Its real fill path,
+        # _update_trade_history(), only processes fills whose oid matches an
+        # order still in the live tracker (all_fillable_orders_by_exchange_order_id),
+        # so a fill arriving after the order left the tracker is DROPPED and
+        # never reaches the DB. That is the mechanism behind the FILLED /
+        # filled_amount=0 rows this endpoint exists to work around.
+        #
+        # So when the per-order method yields nothing, query the venue's raw
+        # fill feed directly through the connector (using ITS credentials and
+        # ITS address -- still no wallet config needed here) and filter by
+        # exchange_order_id ourselves, with no tracker dependency.
+        if not trade_updates:
+            fallback = await _raw_venue_fills(connector, request)
+            if fallback is not None:
+                return fallback
 
         fills = []
         total = Decimal("0")
