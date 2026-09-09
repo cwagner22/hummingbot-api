@@ -160,6 +160,24 @@ async def get_positions(
         # exactly when an orphan-position check is most likely to matter.
         if filter_request.account_names and filter_request.connector_names:
             accounts_to_check = filter_request.account_names
+            # A FAILED fetch must never be served as an empty result.
+            #
+            # WHY (2026-09-09 incident): Hyperliquid rate-limits (HTTP 429) and
+            # this handler caught it, logged a warning nobody reads, and returned
+            # HTTP 200 with an EMPTY LIST. "The exchange refused to answer" and
+            # "this account has no positions" became indistinguishable to every
+            # caller. Measured at ~25% of reads. Downstream, hb-trading's exit
+            # monitor read that as a confirmed-flat position and skipped its
+            # tick; the only thing that stopped it archiving a live position and
+            # abandoning its stop was an unrelated guard.
+            #
+            # The lines above already document the same class of bug biting the
+            # orphan-position check, which deployed an executor on top of a real
+            # 0.82 SPCX position. Same root cause: silence dressed as data.
+            #
+            # An explicitly-filtered request is a question about a SPECIFIC
+            # account+connector, so a partial answer is a wrong answer. Fail loudly.
+            failures: list[str] = []
             for account_name in accounts_to_check:
                 for connector_name in filter_request.connector_names:
                     if "_perpetual" not in connector_name:
@@ -170,7 +188,29 @@ async def get_positions(
                             position["_cursor_id"] = f"{account_name}:{connector_name}:{position.get('trading_pair', '')}"
                         all_positions.extend(positions)
                     except Exception as e:
-                        logger.warning(f"Failed to get positions for {account_name}/{connector_name}: {e}")
+                        logger.error(
+                            f"Failed to get positions for {account_name}/{connector_name}: {e}",
+                            exc_info=True,
+                        )
+                        failures.append(f"{account_name}/{connector_name}: {e}")
+            if failures:
+                # 503, not 500: this is a transient upstream condition (rate
+                # limit / venue unreachable) and the caller should retry rather
+                # than treat it as a permanent server fault.
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "error": "position_read_failed",
+                        "message": (
+                            "One or more position reads failed. Returning an error "
+                            "instead of a partial list, because an empty result is "
+                            "indistinguishable from 'no open positions' and has "
+                            "caused live-money incidents."
+                        ),
+                        "failures": failures,
+                        "partial_count": len(all_positions),
+                    },
+                )
             return paginate_by_cursor(all_positions, filter_request.cursor, filter_request.limit)
 
         # Filter accounts

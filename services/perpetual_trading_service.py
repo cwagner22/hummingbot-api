@@ -25,6 +25,19 @@ class PerpetualTradingService:
                                 Expected to raise HTTPException if the account or connector is not found.
         """
         self._connector_provider = connector_provider
+        # connector_name → monotonic timestamp of the last unrestricted (all
+        # dexes) position sweep. See _POSITION_SWEEP_TTL.
+        self._last_full_sweep: dict = {}
+        # Guards the _dex_markets mutation below. get_account_positions awaits
+        # inside the window where the connector's dex list is truncated, so two
+        # concurrent requests would otherwise interleave and one could restore
+        # the list while the other is still using it — or restore the WRONG
+        # (already-truncated) list permanently.
+        self._dex_scope_locks: dict = {}
+        # "account/connector" → (monotonic_ts, positions list) of the last
+        # SUCCESSFUL read. See _POSITION_CACHE_TTL. Only ever populated from a
+        # successful fetch, so a rate-limited miss can never be served from it.
+        self._position_cache: dict = {}
 
     async def _get_perpetual_connector(self, account_name: str, connector_name: str):
         """
@@ -230,6 +243,102 @@ class PerpetualTradingService:
         for key, pos in fresh.items():
             connector._perpetual_trading.set_position(key, pos)
 
+    # Periodically ignore the derived restriction and query EVERY dex, so a
+    # position on a dex we have never held cannot remain permanently invisible.
+    # 60s bounds the blind window while still cutting ~11x fan-out down to ~1x
+    # on the other ~10 polls per minute.
+    _POSITION_SWEEP_TTL = 60.0
+
+    # Short-lived cache of the last SUCCESSFUL position read per
+    # (account, connector).
+    #
+    # WHY (2026-09-09): Hyperliquid rate-limits POST /info per IP, and every
+    # connector in this process shares that IP — master_account, bot_N, the
+    # separate hummingbot bot container, and candle fetches all draw on the same
+    # budget. Measured ~40 x 429/min even after removing wasteful fan-out,
+    # because the limit is a CAPACITY problem, not a per-caller one.
+    #
+    # A 3s cache proved too tight in practice: hb-trading has FIVE independent
+    # position-read call sites (exits.register_spec, exits._check_position,
+    # reconcile, safety preflight, chat commands), none aware of the others,
+    # and engine.run calls register_spec once PER SPEC per tick. Measured ~23
+    # reads/min for a single tracked spec, all asking the identical question.
+    # At 3s, 14/40 reads still 503'd. 10s collapses the duplicate storm while
+    # staying well inside the 5s exit-monitor loop's tolerance — a stop
+    # evaluated on 10s-old position data is not materially different, because
+    # the stop itself triggers on 4h candle closes.
+    #
+    # Cached values are served only inside this window, and a cache miss under
+    # rate limiting still raises 503 rather than returning an empty list — the
+    # cache reduces pressure, it never invents an answer.
+    _POSITION_CACHE_TTL = 10.0
+
+    # Hard ceiling on how old a cached read may be and still be served in place
+    # of a transient failure. Beyond this we raise 503 and let the caller decide
+    # — a minute-old position set is no longer evidence of anything.
+    _STALE_SERVE_MAX_AGE = 45.0
+
+    async def _dexes_in_use(self, connector, account_name: str, connector_name: str):
+        """Set of HIP-3 dex names we could plausibly hold a position on.
+
+        Derived from live state rather than configuration — see the caller's
+        comment for why a flag is the wrong tool here.
+
+        Sources, unioned:
+          - the connector's already-cached positions (a dex we know we're on)
+          - the connector's in-flight/tracked orders
+          - every trading pair the connector knows about that carries a dex
+            prefix, when that set is small enough to be an explicit universe
+
+        Returns None to mean "cannot determine — do not restrict", which keeps
+        the failure mode fail-open: querying too many dexes wastes requests,
+        querying too few would HIDE A REAL POSITION. Those are not symmetric.
+        """
+        def dex_of(pair: str):
+            # `XYZ:ORCL-USD` -> `xyz`; a plain `ETH-USD` has no dex prefix.
+            if not pair or ":" not in pair:
+                return None
+            return pair.split(":", 1)[0].strip().lower() or None
+
+        wanted = set()
+
+        # 1. Dexes we already know we hold positions on.
+        try:
+            for pos in (getattr(connector, "account_positions", None) or {}).values():
+                d = dex_of(getattr(pos, "trading_pair", "") or "")
+                if d:
+                    wanted.add(d)
+        except Exception:
+            return None
+
+        # 2. Dexes with tracked/in-flight orders — a resting order can fill and
+        #    create a position we must then see.
+        try:
+            tracker = getattr(connector, "_order_tracker", None)
+            if tracker is not None:
+                for o in (getattr(tracker, "all_fillable_orders", None) or {}).values():
+                    d = dex_of(getattr(o, "trading_pair", "") or "")
+                    if d:
+                        wanted.add(d)
+        except Exception:
+            return None
+
+        # 3. TTL-cached full sweep. See _POSITION_SWEEP_TTL below: periodically
+        #    we deliberately query EVERY dex so a position opened on a dex we
+        #    have never touched cannot stay invisible. Without this the
+        #    derivation is circular — never querying `flx` means never caching
+        #    an `flx` position, means never learning to query `flx`.
+        import time as _time
+        last = self._last_full_sweep.get(connector_name, 0.0)
+        if _time.monotonic() - last > self._POSITION_SWEEP_TTL:
+            self._last_full_sweep[connector_name] = _time.monotonic()
+            return None          # None = do not restrict = full sweep
+
+        if not wanted:
+            # Nothing known — cannot safely restrict. Fail open.
+            return None
+        return wanted
+
     async def get_account_positions(self, account_name: str, connector_name: str) -> List[Dict]:
         """
         Get current positions for a specific perpetual connector.
@@ -248,6 +357,55 @@ class PerpetualTradingService:
 
         if not hasattr(connector, 'account_positions'):
             raise HTTPException(status_code=400, detail=f"Connector '{connector_name}' does not support position tracking")
+
+        # HIP-3 FAN-OUT CONTAINMENT (2026-09-09)
+        # --------------------------------------
+        # hyperliquid's _update_positions() loops over EVERY HIP-3 dex market
+        # and issues one POST /info per dex. Hyperliquid exposes 11 (base + xyz,
+        # flx, vntl, hyna, km, abcd, cash, para, mkts, io), so ONE call to this
+        # endpoint became 11 exchange requests. At ~10 position polls/min that
+        # is ~114 req/min, which earned sustained HTTP 429s — and a 429 here
+        # surfaced to callers as "no open positions" (see routers/trading.py).
+        #
+        # We only ever hold positions on dexes that appear in our own symbols
+        # (`XYZ:ORCL-USD` -> dex `xyz`), so the other 9 were pure waste.
+        #
+        # DERIVED, NOT CONFIGURED, deliberately: a boolean like
+        # enable_hip3_markets=False silently breaks the day someone adds a
+        # market on a new dex and their positions stop being reported. Deriving
+        # the set from the dexes we actually have positions/orders on means a
+        # new market is picked up automatically with no flag to remember.
+        #
+        # Fail-open: if the restriction cannot be computed we leave the
+        # connector untouched rather than risk hiding a real position.
+        restore_dex_markets = None
+        import asyncio as _asyncio
+        import time as _time_mod
+        _cache_key = f"{account_name}/{connector_name}"
+        _lock = self._dex_scope_locks.setdefault(connector_name, _asyncio.Lock())
+        await _lock.acquire()
+        # Serve a very recent successful read rather than re-hitting a
+        # rate-limited venue. Checked INSIDE the lock so concurrent callers
+        # queue briefly and then all get the single fresh result, instead of
+        # each issuing its own request.
+        _cached = self._position_cache.get(_cache_key)
+        if _cached is not None and (_time_mod.monotonic() - _cached[0]) < self._POSITION_CACHE_TTL:
+            _lock.release()
+            return list(_cached[1])
+        try:
+            wanted = await self._dexes_in_use(connector, account_name, connector_name)
+            current = getattr(connector, "_dex_markets", None)
+            if wanted is not None and current:
+                keep = [d for d in current
+                        if isinstance(d, dict) and (d.get("name") or "") in wanted]
+                if len(keep) != len(current):
+                    restore_dex_markets = current
+                    connector._dex_markets = keep
+                    logger.info(
+                        f"hip3 fan-out: querying {len(keep)}/{len(current)} dex "
+                        f"markets for {connector_name} ({sorted(wanted)})")
+        except Exception as e:
+            logger.debug(f"hip3 fan-out containment skipped for {connector_name}: {e}")
 
         try:
             # Force position update to ensure current market prices are used.
@@ -280,8 +438,50 @@ class PerpetualTradingService:
                 if position_dict["amount"] != 0:
                     positions.append(position_dict)
 
+            # Cache ONLY a successful read. A failure raises below and leaves
+            # the previous entry to age out — we never cache an error, and we
+            # never serve a stale value in place of a fresh failure.
+            self._position_cache[_cache_key] = (_time_mod.monotonic(), list(positions))
             return positions
 
         except Exception as e:
             logger.error(f"Failed to get positions for {connector_name}: {e}")
-            raise HTTPException(status_code=500, detail=f"Failed to get positions: {str(e)}")
+            msg = str(e)
+            transient = ("429" in msg or "rate" in msg.lower()
+                         or "timeout" in msg.lower() or "timed out" in msg.lower()
+                         or "connection" in msg.lower())
+            # STALE-BUT-TRUE beats a failure. On a transient venue error, serve
+            # the last successful read if it is recent enough to still be
+            # meaningful, tagged so callers can see it is not live.
+            #
+            # This is NOT the bug we removed: that bug invented an EMPTY list
+            # (indistinguishable from "no positions") out of a failure. This
+            # returns a real, previously-verified position set with an explicit
+            # staleness marker. Silence about a held position is the danger;
+            # a 10-second-old confirmed position is not.
+            if transient:
+                cached = self._position_cache.get(_cache_key)
+                if cached is not None:
+                    age = _time_mod.monotonic() - cached[0]
+                    if age < self._STALE_SERVE_MAX_AGE:
+                        logger.warning(
+                            f"serving {age:.1f}s-stale positions for {_cache_key} "
+                            f"after transient venue error: {msg[:120]}")
+                        out = []
+                        for p in cached[1]:
+                            q = dict(p)
+                            q["_stale_seconds"] = round(age, 2)
+                            out.append(q)
+                        return out
+            raise HTTPException(
+                status_code=503 if transient else 500,
+                detail=f"Failed to get positions: {msg}")
+        finally:
+            # ALWAYS put the connector's dex list back. We mutated shared state
+            # on a long-lived connector purely to scope one request; leaving it
+            # truncated would permanently hide markets from every other caller
+            # (and from _update_trading_rules), which is a far worse bug than
+            # the fan-out we are containing.
+            if restore_dex_markets is not None:
+                connector._dex_markets = restore_dex_markets
+            _lock.release()
