@@ -423,7 +423,27 @@ class HyperliquidPerpetualDerivative(PerpetualDerivativePyBase):
         # Only fetch HIP-3/DEX markets if enabled
         exchange_info_dex = []
         if self._enable_hip3_markets:
-            exchange_info_dex = await self._fetch_and_cache_hip3_market_data()
+            # PIVOT PATCH (2026-09-10): retry the HIP-3 fetch before giving up.
+            #
+            # A single 429 here used to be accepted as final. The helper below
+            # preserves the previous dex list rather than blanking it, which
+            # protects position reads — but on a FRESHLY CONSTRUCTED connector
+            # there is no previous list, so the result is an empty one and
+            # _format_trading_rules() then emits base pairs only. Hyperliquid
+            # is rate-limited per IP and shared across accounts, so one
+            # unlucky account (bot_2) loses HIP-3 while another
+            # (master_account) keeps it — exactly what was observed.
+            for _attempt in range(4):
+                exchange_info_dex = await self._fetch_and_cache_hip3_market_data()
+                if exchange_info_dex:
+                    break
+                if _attempt < 3:
+                    delay = 2 ** _attempt          # 1s, 2s, 4s
+                    self.logger().warning(
+                        f"HIP-3 market fetch returned nothing (attempt {_attempt + 1}/4); "
+                        f"retrying in {delay}s before publishing trading rules."
+                    )
+                    await self._sleep(delay)
 
         # Store DEX info separately for reference, don't extend universe
         # PIVOT PATCH: only overwrite when non-empty. _fetch_and_cache_hip3_market_data
@@ -466,8 +486,60 @@ class HyperliquidPerpetualDerivative(PerpetualDerivativePyBase):
                     "dropping them, which would reject every order on those pairs."
                 )
                 _new.update(_kept)
+            elif self._enable_hip3_markets:
+                # PIVOT PATCH (2026-09-10): nothing to keep — this connector has
+                # NEVER successfully loaded HIP-3 rules. Publishing a base-only
+                # set makes every HIP-3 order fail validation with 400 "pair not
+                # supported", and the normal refresh cadence is
+                # TRADING_RULES_INTERVAL = 30 minutes, so the account stays
+                # unable to place or repair a TP for up to half an hour.
+                #
+                # That is precisely how bot_2 was left holding 1.04 SPCX with no
+                # take-profit while the watcher retried every 15s and the API
+                # rejected every attempt.
+                #
+                # Retry in the background on a short interval instead of waiting
+                # for the next scheduled refresh.
+                self.logger().error(
+                    "trading-rules refresh produced NO HIP-3 pairs and none were "
+                    "previously known — every HIP-3 order on this account will be "
+                    "rejected. Scheduling a fast retry rather than waiting "
+                    f"{self.TRADING_RULES_INTERVAL}s for the next refresh."
+                )
+                self._schedule_hip3_rules_retry()
         self._trading_rules.clear()
         self._trading_rules.update(_new)
+
+    def _schedule_hip3_rules_retry(self):
+        """Re-run the trading-rules refresh soon after a HIP-3-less result.
+
+        Guarded so only one retry chain runs at a time: _update_trading_rules
+        calls this, and the retry calls _update_trading_rules again, which
+        would otherwise fan out geometrically while Hyperliquid is throttling.
+        """
+        task = getattr(self, "_hip3_rules_retry_task", None)
+        if task is not None and not task.done():
+            return
+
+        async def _retry():
+            for delay in (15, 30, 60, 120):
+                await self._sleep(delay)
+                try:
+                    await self._update_trading_rules()
+                except Exception as e:                      # noqa: BLE001
+                    self.logger().warning(f"HIP-3 trading-rules retry failed: {e}")
+                    continue
+                if any(":" in p for p in self._trading_rules):
+                    self.logger().info(
+                        "HIP-3 trading rules recovered — HIP-3 orders accepted again."
+                    )
+                    return
+            self.logger().error(
+                "HIP-3 trading rules still unavailable after all fast retries; "
+                "falling back to the normal refresh interval."
+            )
+
+        self._hip3_rules_retry_task = safe_ensure_future(_retry())
 
     async def _initialize_trading_pair_symbol_map(self):
         try:
