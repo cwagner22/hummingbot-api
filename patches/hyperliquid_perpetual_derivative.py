@@ -435,9 +435,39 @@ class HyperliquidPerpetualDerivative(PerpetualDerivativePyBase):
         self._initialize_trading_pair_symbols_from_exchange_info(exchange_info=exchange_info)
         # Keep base universe unchanged - only use validated perpetual indices
         trading_rules_list = await self._format_trading_rules(exchange_info)
+
+        # PIVOT PATCH (2026-09-10): do NOT wipe known HIP-3 trading rules when
+        # this refresh could not see the HIP-3 dexes.
+        #
+        # _format_trading_rules() derives HIP-3 rules from self._dex_markets.
+        # If the dex fetch 429'd, that list is empty, so the rebuilt rule set
+        # contains base pairs ONLY — and because the old code cleared the dict
+        # first, every HIP-3 pair silently vanished from trading_rules until
+        # some later refresh happened to succeed.
+        #
+        # accounts_service.place_trade() validates against trading_rules, so
+        # the visible symptom is every order on a HIP-3 pair being rejected
+        # with HTTP 400 "Trading pair 'XYZ:SPCX-USD' not supported" while
+        # /market-data/prices happily quotes that exact pair. That crashed the
+        # loop watcher mid-reattach: it had already cancelled the old TP, so
+        # the SHORT leg was left holding 1.04 SPCX with NO close order at all.
+        #
+        # Merge instead of replace: a rule we cannot currently rebuild is not
+        # evidence that the market disappeared.
+        _new = {tr.trading_pair: tr for tr in trading_rules_list}
+        _saw_hip3 = any(":" in p for p in _new)
+        if not _saw_hip3:
+            _kept = {p: tr for p, tr in self._trading_rules.items() if ":" in p}
+            if _kept:
+                self.logger().warning(
+                    f"trading-rules refresh returned no HIP-3 pairs (dex list had "
+                    f"{len(self._dex_markets or [])} entries) — KEEPING {len(_kept)} "
+                    f"previously-known HIP-3 rule(s) {sorted(_kept)} instead of "
+                    "dropping them, which would reject every order on those pairs."
+                )
+                _new.update(_kept)
         self._trading_rules.clear()
-        for trading_rule in trading_rules_list:
-            self._trading_rules[trading_rule.trading_pair] = trading_rule
+        self._trading_rules.update(_new)
 
     async def _initialize_trading_pair_symbol_map(self):
         try:
