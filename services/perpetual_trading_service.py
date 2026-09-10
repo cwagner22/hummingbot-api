@@ -441,16 +441,38 @@ class PerpetualTradingService:
                 # nastier because the response looks healthy.
                 #
                 # We cannot fix the vendored connector from here (site-packages
-                # is wiped on image rebuild), so we detect the condition: count
-                # dex position calls that fail during the update, and if any
-                # did, this read is INCOMPLETE. An incomplete read is a failed
-                # read — raise, never return it as truth.
+                # is wiped on image rebuild), so we assert COVERAGE instead of
+                # merely detecting failures.
+                #
+                # Detecting failures alone was not enough (2026-09-10): the
+                # guard fired 48 times and correctly returned 503, yet ~10% of
+                # reads STILL came back 200-OK missing both HIP-3 pairs. Those
+                # reads made ZERO dex calls, so there was no failure to catch.
+                # Whatever empties `_dex_markets` (a concurrent trading-rule
+                # refresh resetting it to [] mid-read, a restriction computing
+                # an empty keep-list, a connector rebuilt without hydration),
+                # the observable symptom is identical and the consequence is
+                # the same silent prune.
+                #
+                # So the invariant is positive: if HIP-3 is enabled, a position
+                # read MUST have queried at least one dex. Zero dex calls means
+                # the read cannot have seen HIP-3 positions, and every one of
+                # them is about to be pruned from the cache. That is an
+                # incomplete read no matter why it happened.
                 _failed_dexes: list = []
+                _dex_calls = 0
                 _orig_api_post = connector._api_post
 
                 async def _counting_api_post(*args, **kwargs):
+                    nonlocal _dex_calls
                     _params = kwargs.get("data") or kwargs.get("params") or {}
                     _dex = _params.get("dex") if isinstance(_params, dict) else None
+                    _is_pos = (
+                        isinstance(_params, dict)
+                        and _params.get("type") == "clearinghouseState"
+                    )
+                    if _dex and _is_pos:
+                        _dex_calls += 1
                     try:
                         return await _orig_api_post(*args, **kwargs)
                     except Exception as _e:
@@ -466,16 +488,74 @@ class PerpetualTradingService:
                 finally:
                     connector._api_post = _orig_api_post
 
+                _hip3_on = bool(getattr(connector, "_enable_hip3_markets", False))
+                _dex_markets = getattr(connector, "_dex_markets", None) or []
+
+                # Which dexes do we actually CARE about? Only those we hold a
+                # position on, or that a caller asked about. A failure on some
+                # unrelated dex we have never traded is not a reason to refuse
+                # the whole read.
+                #
+                # PIVOT PATCH (2026-09-10, revised): the first version of this
+                # guard failed the read if ANY dex fetch failed. Hyperliquid
+                # fans out to every listed HIP-3 dex (10+ and growing), all
+                # sharing one per-IP rate limit, so under load at least one
+                # nearly always 429s — producing 23 spurious 503s in 15 min
+                # while the only dex we trade (xyz) had succeeded. That trades
+                # a silent-wrong-answer bug for a loud-no-answer bug, which is
+                # safer but still broken: the engine skips every one of those
+                # ticks and stops enforcing stops.
+                _held_dexes = set()
+                try:
+                    for _key, _pos in (connector._perpetual_trading.account_positions or {}).items():
+                        _pair = str(getattr(_pos, "trading_pair", "") or _key)
+                        if ":" in _pair:
+                            _held_dexes.add(_pair.split(":", 1)[0].strip().lower())
+                except Exception:
+                    # Cannot determine holdings — fall back to strict behaviour.
+                    _held_dexes = None
+
                 if _failed_dexes:
+                    _failed_names = {f.split(":", 1)[0].strip().lower() for f in _failed_dexes}
+                    if _held_dexes is None:
+                        _relevant = _failed_names          # unknown → be strict
+                    else:
+                        _relevant = _failed_names & _held_dexes
+                    if _relevant:
+                        raise HTTPException(
+                            status_code=503,
+                            detail=(
+                                "position read INCOMPLETE: dex fetch failed for "
+                                f"{sorted(_relevant)}, which this account holds "
+                                "positions on. The connector prunes positions "
+                                "missing from a partial fetch, so returning this "
+                                "would report open positions as closed. Retry."
+                            ),
+                        )
+                    # Failures only on dexes we hold nothing on: the answer for
+                    # everything we own is complete, so serve it.
+                    logger.info(
+                        f"{len(_failed_dexes)} HIP-3 dex fetch(es) failed on dexes "
+                        f"this account holds no position on ({'; '.join(_failed_dexes[:4])}) "
+                        "— serving the read, coverage of held positions is complete."
+                    )
+
+                if _hip3_on and _dex_calls == 0:
+                    # Diagnostic detail deliberately at WARNING so the cause is
+                    # recoverable from logs rather than needing a live repro.
+                    logger.warning(
+                        "position read made ZERO HIP-3 dex calls "
+                        f"(_dex_markets={len(_dex_markets)} entries: "
+                        f"{[d.get('name') for d in _dex_markets if isinstance(d, dict)][:6]}) "
+                        f"for {_cache_key} — treating as incomplete")
                     raise HTTPException(
                         status_code=503,
                         detail=(
-                            "position read INCOMPLETE: "
-                            f"{len(_failed_dexes)} HIP-3 dex fetch(es) failed "
-                            f"({'; '.join(_failed_dexes[:4])}). The connector "
-                            "prunes positions missing from a partial fetch, so "
-                            "returning this would report open positions as "
-                            "closed. Retry."
+                            "position read INCOMPLETE: HIP-3 markets are enabled "
+                            "but no dex was queried, so no HIP-3 position could "
+                            f"have been seen (_dex_markets={len(_dex_markets)}). "
+                            "Returning an error rather than a response that would "
+                            "silently omit them. Retry."
                         ),
                     )
 

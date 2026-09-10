@@ -1259,6 +1259,8 @@ class HyperliquidPerpetualDerivative(PerpetualDerivativePyBase):
         # that dex", because the prune at the end of this method deletes every
         # cached position that this fetch did not return.
         hip3_complete = True
+        failed_dex_names: set = set()
+        dex_list: list = []
         if self._enable_hip3_markets:
             dex_list = list(self._dex_markets or [])
             if not dex_list:
@@ -1286,6 +1288,13 @@ class HyperliquidPerpetualDerivative(PerpetualDerivativePyBase):
                     # PIVOT PATCH: was debug-level and silently swallowed, so a
                     # 429 here produced a healthy-looking response that had
                     # quietly dropped every position on this dex.
+                    #
+                    # Record WHICH dex failed rather than a single global flag:
+                    # Hyperliquid fans out to every listed HIP-3 dex, so under
+                    # rate-limit pressure some unrelated dex nearly always
+                    # fails. Blanking coverage globally would stop us pruning
+                    # genuinely-closed positions on dexes that read fine.
+                    failed_dex_names.add(str(dex_name).strip().lower())
                     hip3_complete = False
                     self.logger().warning(
                         f"Error fetching positions for DEX {dex_name}: {e} — "
@@ -1349,7 +1358,12 @@ class HyperliquidPerpetualDerivative(PerpetualDerivativePyBase):
             _pos = self._perpetual_trading.account_positions.get(key)
             _pair = str(getattr(_pos, "trading_pair", "") or key)
             _is_hip3 = ":" in _pair
-            if _is_hip3 and not hip3_complete:
+            _pos_dex = _pair.split(":", 1)[0].strip().lower() if _is_hip3 else ""
+            # Prune only if THIS position's own venue was read successfully.
+            # A failure on some unrelated dex must not freeze pruning for
+            # everything else, or genuinely-closed positions linger forever.
+            _blind = (not dex_list) if _is_hip3 else False
+            if _is_hip3 and (_blind or _pos_dex in failed_dex_names):
                 self.logger().warning(
                     f"NOT pruning {_pair}: this position read did not cover its "
                     "dex, so its absence is not evidence that it closed."
