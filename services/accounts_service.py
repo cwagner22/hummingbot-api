@@ -873,7 +873,8 @@ class AccountsService:
 
     async def place_trade(self, account_name: str, connector_name: str, trading_pair: str,
                          trade_type: TradeType, amount: Decimal, order_type: OrderType = OrderType.LIMIT,
-                         price: Optional[Decimal] = None, position_action: PositionAction = PositionAction.OPEN) -> str:
+                         price: Optional[Decimal] = None, position_action: PositionAction = PositionAction.OPEN,
+                         trigger: Optional[Dict[str, Any]] = None) -> str:
         """
         Place a trade using the specified account and connector.
 
@@ -1010,13 +1011,18 @@ class AccountsService:
         try:
             # Place the order using the connector with quantized values
             # (position_action will be ignored by non-perpetual connectors)
+            # `trigger` rides through **kwargs: buy()/sell() forward kwargs to
+            # _create_order, which forwards them to the connector's
+            # _place_order. Only connectors that understand the key act on it.
+            extra = {"trigger": trigger} if trigger else {}
             if trade_type == TradeType.BUY:
                 order_id = connector.buy(
                     trading_pair=trading_pair,
                     amount=quantized_amount,
                     order_type=order_type,
                     price=price or Decimal("1"),
-                    position_action=position_action
+                    position_action=position_action,
+                    **extra,
                 )
             else:
                 order_id = connector.sell(
@@ -1024,7 +1030,8 @@ class AccountsService:
                     amount=quantized_amount,
                     order_type=order_type,
                     price=price or Decimal("1"),
-                    position_action=position_action
+                    position_action=position_action,
+                    **extra,
                 )
 
             logger.info(f"Placed {trade_type} order for {amount} {trading_pair} on {connector_name} (Account: {account_name}). Order ID: {order_id}")

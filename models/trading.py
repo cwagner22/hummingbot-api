@@ -18,6 +18,16 @@ class TradeRequest(BaseModel):
     order_type: Literal["LIMIT", "MARKET", "LIMIT_MAKER"] = Field(default="LIMIT", description="Type of order")
     price: Optional[Decimal] = Field(default=None, description="Price for limit orders")
     position_action: Literal["OPEN", "CLOSE"] = Field(default="OPEN", description="Position action for perpetual contracts (OPEN/CLOSE)")
+    trigger: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Exchange-native trigger order (Hyperliquid perpetuals). "
+            "Shape: {\"triggerPx\": float, \"tpsl\": \"sl\"|\"tp\", \"isMarket\": bool}. "
+            "The venue enforces the trigger, so the resulting stop or take-profit "
+            "survives client restarts and disconnections. Combine with "
+            "position_action=CLOSE for a reduce-only exit."
+        ),
+    )
 
     @field_validator('trade_type')
     @classmethod
@@ -157,6 +167,15 @@ class OrderFilterRequest(TimeRangePaginationParams):
     connector_names: Optional[List[str]] = Field(default=None, description="List of connector names to filter by")
     trading_pairs: Optional[List[str]] = Field(default=None, description="List of trading pairs to filter by")
     status: Optional[str] = Field(default=None, description="Order status filter")
+    order_ids: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "Filter to specific client order ids. Without this a caller looking "
+            "for one order must page through the newest N and filter locally, "
+            "which silently returns 'not found' when the order has aged out of "
+            "that window."
+        ),
+    )
 
 
 class ActiveOrderFilterRequest(PaginationParams):

@@ -788,6 +788,35 @@ class HyperliquidPerpetualDerivative(PerpetualDerivativePyBase):
         if order_type is OrderType.MARKET:
             param_order_type = {"limit": {"tif": "Ioc"}}
 
+        # PIVOT PATCH (2026-09-10): exchange-native trigger (stop/take-profit)
+        # orders.
+        #
+        # Hyperliquid supports {"trigger": {"isMarket", "triggerPx", "tpsl"}}
+        # and this connector's wire layer already encodes and SIGNS it
+        # (hyperliquid_perpetual_web_utils.order_type_to_wire /
+        # order_type_to_tuple, types 4-7). Nothing ever CONSTRUCTED one,
+        # because Hummingbot's generic OrderType enum has no stop type -- so
+        # the capability existed but was unreachable.
+        #
+        # Passing it as a kwarg reaches the existing plumbing without adding an
+        # enum value that all ~100 connectors would have to honour.
+        #
+        # Why this matters: every stop in this system was evaluated in-process,
+        # so it died with the engine. A resting trigger order is enforced by
+        # the venue whether or not anything of ours is running.
+        trigger = kwargs.get("trigger")
+        if trigger:
+            missing = {"triggerPx", "tpsl", "isMarket"} - set(trigger)
+            if missing:
+                raise ValueError(f"trigger order missing required key(s): {sorted(missing)}")
+            if trigger["tpsl"] not in ("tp", "sl"):
+                raise ValueError(f"trigger.tpsl must be 'tp' or 'sl', got {trigger['tpsl']!r}")
+            param_order_type = {"trigger": {
+                "triggerPx": float(trigger["triggerPx"]),
+                "tpsl": trigger["tpsl"],
+                "isMarket": bool(trigger["isMarket"]),
+            }}
+
         api_params = {
             "type": "order",
             "grouping": "na",

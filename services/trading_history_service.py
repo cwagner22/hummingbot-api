@@ -56,10 +56,12 @@ class TradingHistoryService:
     async def get_orders(self, account_name: Optional[str] = None, connector_name: Optional[str] = None,
                          trading_pair: Optional[str] = None, status: Optional[str] = None,
                          start_time: Optional[int] = None, end_time: Optional[int] = None,
-                         limit: int = 100, offset: int = 0) -> List[Dict]:
+                         limit: int = 100, offset: int = 0,
+                         order_ids: Optional[List[str]] = None) -> List[Dict]:
         """Get order history using OrderRepository."""
         async def _fn(order_repo):
             orders = await order_repo.get_orders(
+                order_ids=order_ids,
                 account_name=account_name,
                 connector_name=connector_name,
                 trading_pair=trading_pair,

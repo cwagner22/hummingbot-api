@@ -78,11 +78,18 @@ class OrderRepository:
                         status: Optional[str] = None,
                         start_time: Optional[int] = None, 
                         end_time: Optional[int] = None,
-                        limit: int = 100, offset: int = 0) -> List[Order]:
+                        limit: int = 100, offset: int = 0,
+                        order_ids: Optional[List[str]] = None) -> List[Order]:
         """Get orders with filtering and pagination."""
         query = select(Order)
         
         # Apply filters
+        if order_ids:
+            # Looking up specific orders by id. Without this the caller has to
+            # fetch the newest N and filter client-side, which returns "not
+            # found" for any order that has aged out of that window -- a silent
+            # false negative indistinguishable from a cancelled order.
+            query = query.where(Order.client_order_id.in_(order_ids))
         if account_name:
             query = query.where(Order.account_name == account_name)
         if connector_name:

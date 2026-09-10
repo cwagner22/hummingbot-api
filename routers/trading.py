@@ -65,6 +65,7 @@ async def place_trade(
             order_type=order_type_enum,
             price=trade_request.price,
             position_action=position_action_enum,
+            trigger=trade_request.trigger,
         )
 
         return TradeResponse(
@@ -359,6 +360,7 @@ async def get_orders(
                     status=filter_request.status,
                     start_time=filter_request.start_time,
                     end_time=filter_request.end_time,
+                    order_ids=filter_request.order_ids,
                     limit=filter_request.limit * 2,  # Get more for filtering
                     offset=0,
                 )
