@@ -507,6 +507,18 @@ class HyperliquidPerpetualDerivative(PerpetualDerivativePyBase):
                     f"{self.TRADING_RULES_INTERVAL}s for the next refresh."
                 )
                 self._schedule_hip3_rules_retry()
+        # PIVOT PATCH (2026-09-10): publish whether this rule set is KNOWN to be
+        # incomplete, so order validation can tell "this pair does not exist"
+        # apart from "we failed to load this pair's rules".
+        #
+        # Without it, place_trade() answers 400 for both. 400 reads as a
+        # permanent client error, so callers treat a transient rate-limit as a
+        # bad request: the loop watcher logged 400 every 15s for 13 minutes
+        # while bot_2 sat with no take-profit, and nothing in the chain could
+        # tell that retrying was the correct response.
+        self._hip3_rules_incomplete = bool(self._enable_hip3_markets) and not any(
+            ":" in p for p in _new
+        )
         self._trading_rules.clear()
         self._trading_rules.update(_new)
 

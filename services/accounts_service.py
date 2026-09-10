@@ -940,6 +940,25 @@ class AccountsService:
         
         # Validate trading pair and get trading rule
         if trading_pair not in connector.trading_rules:
+            # PIVOT PATCH (2026-09-10): distinguish "unknown pair" from "rules
+            # not loaded for this pair". A HIP-3 pair is absent from
+            # trading_rules whenever its dex fetch was rate-limited, which is
+            # transient — but answering 400 tells the caller it is permanent.
+            #
+            # Real incident: bot_2 held 1.04 SPCX with no take-profit while the
+            # loop watcher retried every 15s and got 400 "pair not supported"
+            # each time, on a pair /market-data/prices was quoting fine.
+            if getattr(connector, "_hip3_rules_incomplete", False) and ":" in trading_pair:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        f"Trading rules for '{trading_pair}' are not loaded on "
+                        f"{connector_name} for account '{account_name}'. The HIP-3 "
+                        "market fetch was rate-limited, so this pair is temporarily "
+                        "unavailable for order placement — it is NOT an invalid pair. "
+                        "A background retry is in progress; retry shortly."
+                    ),
+                )
             available_pairs = list(connector.trading_rules.keys())[:10]  # Show first 10
             more_text = f" (and {len(connector.trading_rules) - 10} more)" if len(connector.trading_rules) > 10 else ""
             raise HTTPException(
