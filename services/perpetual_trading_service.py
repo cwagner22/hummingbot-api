@@ -9,6 +9,17 @@ from hummingbot.core.data_type.common import PositionMode
 logger = logging.getLogger(__name__)
 
 
+class _IncompletePositionRead(Exception):
+    """A position read that did not cover a dex we hold positions on.
+
+    Raised INSIDE the try block so it flows through the same handler as a raw
+    venue error, making it eligible for stale-serve. It is transient by
+    definition: the cause is a 429/timeout on one dex and the next read usually
+    succeeds. A recent CONFIRMED snapshot beats returning nothing, because
+    nothing makes the engine skip the tick and skip evaluating the stop.
+    """
+
+
 class PerpetualTradingService:
     """
     Perpetual-specific trading operations: leverage, position mode and position queries.
@@ -522,15 +533,24 @@ class PerpetualTradingService:
                     else:
                         _relevant = _failed_names & _held_dexes
                     if _relevant:
-                        raise HTTPException(
-                            status_code=503,
-                            detail=(
-                                "position read INCOMPLETE: dex fetch failed for "
-                                f"{sorted(_relevant)}, which this account holds "
-                                "positions on. The connector prunes positions "
-                                "missing from a partial fetch, so returning this "
-                                "would report open positions as closed. Retry."
-                            ),
+                        # A 429 on a dex we hold is transient, not fatal. Fall
+                        # through to the stale-serve path below instead of
+                        # raising here: a 20s-old CONFIRMED position is strictly
+                        # better than no answer, because no answer makes the
+                        # engine skip the tick and skip evaluating the stop.
+                        #
+                        # PIVOT PATCH (2026-09-10): this used to raise 503
+                        # directly. Because the except-handler re-raises
+                        # HTTPException untouched, it bypassed the stale-serve
+                        # logic ~100 lines below that exists for exactly this
+                        # case — so every 429 on xyz cost a whole tick of stop
+                        # enforcement even though a good recent read was cached.
+                        raise _IncompletePositionRead(
+                            "position read INCOMPLETE: dex fetch failed for "
+                            f"{sorted(_relevant)}, which this account holds "
+                            "positions on. The connector prunes positions "
+                            "missing from a partial fetch, so returning this "
+                            "would report open positions as closed."
                         )
                     # Failures only on dexes we hold nothing on: the answer for
                     # everything we own is complete, so serve it.
@@ -586,19 +606,23 @@ class PerpetualTradingService:
             return positions
 
         except HTTPException:
-            # Already a deliberate, well-formed HTTP error (e.g. the
-            # INCOMPLETE-read 503 above). Re-raise untouched: routing it
-            # through the generic handler below would re-wrap it as a 500 and,
-            # worse, let the stale-serve path answer a KNOWN-incomplete read
-            # with cached data. An incomplete read must reach the caller as a
-            # failure, not be quietly patched over.
+            # Already a deliberate, well-formed HTTP error. Re-raise untouched
+            # so the generic handler cannot re-wrap it as a 500.
+            #
+            # The incomplete-read case deliberately does NOT come through here
+            # any more: it raises _IncompletePositionRead so it can reach
+            # stale-serve. Serving a previously-VERIFIED snapshot (age-capped,
+            # tagged _stale_seconds) is not "patching over" the failure — the
+            # cached read was complete when taken. Returning nothing was the
+            # worse outcome: it cost a full tick of stop enforcement.
             raise
         except Exception as e:
             logger.error(f"Failed to get positions for {connector_name}: {e}")
             msg = str(e)
             transient = ("429" in msg or "rate" in msg.lower()
                          or "timeout" in msg.lower() or "timed out" in msg.lower()
-                         or "connection" in msg.lower())
+                         or "connection" in msg.lower()
+                         or isinstance(e, _IncompletePositionRead))
             # STALE-BUT-TRUE beats a failure. On a transient venue error, serve
             # the last successful read if it is recent enough to still be
             # meaningful, tagged so callers can see it is not live.
