@@ -30,6 +30,11 @@ services:
       # OURS: bind-mount patched sources so fixes deploy without an image rebuild.
       # Keep in sync with the COPY lines in Dockerfile.
       - ./patches/bybit_perpetual_derivative.py:/opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/connector/derivative/bybit_perpetual/bybit_perpetual_derivative.py:ro
+      # Hyperliquid: never blank _dex_markets mid-refresh, and never prune a
+      # HIP-3 position from a fetch that did not cover its dex. Root cause of
+      # the 2026-09-10 false-FLAT (healthy 200s silently omitting open HIP-3
+      # positions). See the PIVOT PATCH comments in the file.
+      - ./patches/hyperliquid_perpetual_derivative.py:/opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/connector/derivative/hyperliquid_perpetual/hyperliquid_perpetual_derivative.py:ro
       - ./services/perpetual_trading_service.py:/hummingbot-api/services/perpetual_trading_service.py:ro
       - ./services/accounts_service.py:/hummingbot-api/services/accounts_service.py:ro
       - ./services/market_data_service.py:/hummingbot-api/services/market_data_service.py:ro

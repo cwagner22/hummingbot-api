@@ -55,6 +55,23 @@ COPY patches/martingale_executor.py /opt/conda/envs/hummingbot-api/lib/python3.1
 # master. Paired with the position-cache fix in services/perpetual_trading_service.py.
 COPY patches/bybit_perpetual_derivative.py /opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/connector/derivative/bybit_perpetual/bybit_perpetual_derivative.py
 
+# Replace the stock hyperliquid_perpetual_derivative.py. Two related defects,
+# both of which turned a rate-limited fetch into "your position closed":
+#
+#  1. _fetch_and_cache_hip3_market_data() set self._dex_markets = [] and THEN
+#     awaited several network calls. _update_positions() iterates that same
+#     list, so any position read landing in that window queried zero dexes.
+#  2. _update_positions() swallowed per-dex fetch failures at debug level and
+#     then unconditionally pruned every cached position the fetch had not
+#     returned — deleting live HIP-3 positions and answering HTTP 200.
+#
+# Together these produced healthy-looking 200 responses that silently omitted
+# open positions (measured 15/45, then 3/30 after a partial fix), which the
+# trading engine correctly read as "flat" and nearly archived a live 5.098
+# ORCL position on. Now the dex list is published atomically and a position is
+# only pruned if the fetch actually covered its venue.
+COPY patches/hyperliquid_perpetual_derivative.py /opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/connector/derivative/hyperliquid_perpetual/hyperliquid_perpetual_derivative.py
+
 # Register martingale_executor in the ExecutorConfigBase Literal type so pydantic
 # doesn't reject the type discriminator and break the WS push loop.
 RUN python3 -c "\
