@@ -416,7 +416,68 @@ class PerpetualTradingService:
             if connector_name == "bybit_perpetual":
                 await self._refresh_bybit_positions_from_exchange(connector)
             else:
-                await connector._update_positions()
+                # PARTIAL-FETCH DETECTION (2026-09-09) — the load-bearing part.
+                #
+                # Hyperliquid's connector fetches base-dex positions in one
+                # call, then loops over each HIP-3 dex in a SEPARATE call. A
+                # failing dex call is swallowed at debug level:
+                #
+                #     except Exception as e:
+                #         self.logger().debug(f"Error fetching positions for DEX {dex}: {e}")
+                #
+                # and then, unconditionally, every cached position absent from
+                # THIS fetch is deleted:
+                #
+                #     for key in list(account_positions.keys()):
+                #         if key not in seen_keys:
+                #             remove_position(key)
+                #
+                # So one 429 on the `xyz` dex silently deletes every xyz
+                # position and we return HTTP 200 with a non-empty list that
+                # simply omits them. Measured: 15 of 45 reads (33%) returned
+                # only base-dex pairs while two HIP-3 positions were open.
+                # Downstream that is indistinguishable from "position closed" —
+                # it is the empty-list bug again, one layer deeper and far
+                # nastier because the response looks healthy.
+                #
+                # We cannot fix the vendored connector from here (site-packages
+                # is wiped on image rebuild), so we detect the condition: count
+                # dex position calls that fail during the update, and if any
+                # did, this read is INCOMPLETE. An incomplete read is a failed
+                # read — raise, never return it as truth.
+                _failed_dexes: list = []
+                _orig_api_post = connector._api_post
+
+                async def _counting_api_post(*args, **kwargs):
+                    _params = kwargs.get("data") or kwargs.get("params") or {}
+                    _dex = _params.get("dex") if isinstance(_params, dict) else None
+                    try:
+                        return await _orig_api_post(*args, **kwargs)
+                    except Exception as _e:
+                        # Only position-scoped dex calls matter here; a failure
+                        # on the base call already propagates on its own.
+                        if _dex:
+                            _failed_dexes.append(f"{_dex}: {type(_e).__name__}")
+                        raise
+
+                connector._api_post = _counting_api_post
+                try:
+                    await connector._update_positions()
+                finally:
+                    connector._api_post = _orig_api_post
+
+                if _failed_dexes:
+                    raise HTTPException(
+                        status_code=503,
+                        detail=(
+                            "position read INCOMPLETE: "
+                            f"{len(_failed_dexes)} HIP-3 dex fetch(es) failed "
+                            f"({'; '.join(_failed_dexes[:4])}). The connector "
+                            "prunes positions missing from a partial fetch, so "
+                            "returning this would report open positions as "
+                            "closed. Retry."
+                        ),
+                    )
 
             positions = []
             raw_positions = connector.account_positions
@@ -444,6 +505,14 @@ class PerpetualTradingService:
             self._position_cache[_cache_key] = (_time_mod.monotonic(), list(positions))
             return positions
 
+        except HTTPException:
+            # Already a deliberate, well-formed HTTP error (e.g. the
+            # INCOMPLETE-read 503 above). Re-raise untouched: routing it
+            # through the generic handler below would re-wrap it as a 500 and,
+            # worse, let the stale-serve path answer a KNOWN-incomplete read
+            # with cached data. An incomplete read must reach the caller as a
+            # failure, not be quietly patched over.
+            raise
         except Exception as e:
             logger.error(f"Failed to get positions for {connector_name}: {e}")
             msg = str(e)
