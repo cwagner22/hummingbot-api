@@ -1386,14 +1386,74 @@ class HyperliquidPerpetualDerivative(PerpetualDerivativePyBase):
             self._user_abstraction_mode = abstraction_mode
         return self._user_abstraction_mode
 
+    # PIVOT PATCH (2026-09-11): cooldown after a rate-limited position read.
+    #
+    # Every position read fans out to the base userState call plus one call per
+    # HIP-3 dex. When the venue rate-limits us the whole fan-out still fires,
+    # so a single 429 becomes 2+ upstream requests, and the next tick repeats
+    # it immediately: measured pairs of 429s ~250ms apart, ~75 per 10 minutes,
+    # with no interval widening anywhere on this path.
+    #
+    # Nothing broke because stale-serve covers it, but retrying into a rate
+    # limit at tick cadence is exactly what sustains the limit. After a
+    # rate-limited read, refuse to hit the venue again until the cooldown
+    # expires and let the caller serve from cache; widen the cooldown while
+    # failures continue, reset on success.
+    _POSITION_RL_COOLDOWN_INITIAL = 2.0
+    _POSITION_RL_COOLDOWN_MAX = 30.0
+
+    def _position_rl_remaining(self) -> float:
+        """Seconds left on the rate-limit cooldown, 0.0 when clear to fetch."""
+        until = getattr(self, "_position_rl_until", 0.0)
+        return max(0.0, until - time.time())
+
+    def _note_position_rate_limited(self) -> None:
+        cur = getattr(self, "_position_rl_cooldown", 0.0) or 0.0
+        nxt = min(max(cur * 2.0, self._POSITION_RL_COOLDOWN_INITIAL),
+                  self._POSITION_RL_COOLDOWN_MAX)
+        self._position_rl_cooldown = nxt
+        self._position_rl_until = time.time() + nxt
+        self.logger().warning(
+            "position read rate-limited — pausing venue position fetches for "
+            "%.1fs (cached/stale positions still served). Retrying into a 429 "
+            "is what keeps the limit engaged.", nxt,
+        )
+
+    def _note_position_ok(self) -> None:
+        if getattr(self, "_position_rl_cooldown", 0.0):
+            self._position_rl_cooldown = 0.0
+            self._position_rl_until = 0.0
+
+    @staticmethod
+    def _is_rate_limited(exc: Exception) -> bool:
+        return "429" in str(exc)
+
     async def _update_positions(self):
+        # Still cooling down from a rate-limited read: do not touch the venue.
+        # Raising keeps the existing contract -- the service layer already
+        # treats a failed read as transient and serves the last good snapshot,
+        # rather than reporting an empty position set.
+        remaining = self._position_rl_remaining()
+        if remaining > 0:
+            raise IOError(
+                f"position read skipped: venue rate-limited, {remaining:.1f}s "
+                f"of cooldown remaining (serving cached positions)"
+            )
+
         all_positions = []
 
         # Fetch base perpetual positions (no dex param)
-        base_positions = await self._api_post(path_url=CONSTANTS.POSITION_INFORMATION_URL,
-                                              data={"type": CONSTANTS.USER_STATE_TYPE,
-                                                    "user": self.hyperliquid_perpetual_address}
-                                              )
+        try:
+            base_positions = await self._api_post(path_url=CONSTANTS.POSITION_INFORMATION_URL,
+                                                  data={"type": CONSTANTS.USER_STATE_TYPE,
+                                                        "user": self.hyperliquid_perpetual_address}
+                                                  )
+        except Exception as e:
+            if self._is_rate_limited(e):
+                # Do NOT continue into the dex fan-out: those calls share the
+                # same limit and would each add another 429.
+                self._note_position_rate_limited()
+            raise
         all_positions.extend(base_positions.get("assetPositions", []))
 
         # Fetch HIP-3 positions for each DEX market (only if enabled)
@@ -1444,6 +1504,17 @@ class HyperliquidPerpetualDerivative(PerpetualDerivativePyBase):
                         "marking this read incomplete so cached HIP-3 positions "
                         "are not pruned."
                     )
+                    # PIVOT PATCH (2026-09-11): abandon the rest of the fan-out
+                    # on a rate limit. Every remaining dex shares the same
+                    # per-IP budget, so continuing only converts one 429 into
+                    # several while guaranteeing the read is incomplete anyway.
+                    if self._is_rate_limited(e):
+                        self._note_position_rate_limited()
+                        break
+
+        # A read that reached the venue without being rate-limited clears the
+        # cooldown, so a single transient 429 cannot hold the path open.
+        self._note_position_ok()
 
         # Process all positions
         processed_coins = set()  # Track processed coins to avoid duplicates
