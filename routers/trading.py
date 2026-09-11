@@ -537,6 +537,104 @@ async def _raw_venue_fills(connector, request) -> Optional[dict]:
     return None
 
 
+class AccountFillsRequest(BaseModel):
+    """Every venue fill on an account, regardless of who placed the order."""
+
+    account_name: str
+    connector_name: str
+    start_time_ms: Optional[int] = None
+
+
+@router.post("/accounts/fills")
+async def get_account_fills(
+    request: AccountFillsRequest,
+    connector_service=Depends(get_connector_service),
+):
+    """Every fill on an account, straight from the EXCHANGE.
+
+    WHY THIS EXISTS (2026-09-11)
+    ----------------------------
+    /orders/fills answers "how much of MY order filled" -- it needs an
+    exchange_order_id, so it can only ever see orders this system placed. A
+    stop placed by hand in the exchange UI has no order id we know, so its fill
+    is invisible to every endpoint here, and the trade's exit never reaches
+    Notion.
+
+    That is not hypothetical: a hand-placed stop closed 5.098 ORCL on
+    2026-09-10 and the close existed nowhere in this API -- not in the orders
+    table, not in /trading/trades, not in /orders/fills.
+
+    The reconciler previously solved this by calling Hyperliquid's public
+    userFills keyed by a wallet address held in local config. That was removed
+    on 2026-09-04 (PIVOT_HL_WALLETS) because storing wallet addresses was
+    unnecessary and venue-specific. This endpoint restores the capability
+    through the connector's own credentials: no wallet configuration, and it
+    generalises to any venue whose connector exposes an account fill feed.
+
+    Returns fills newest-first with the venue's own field names preserved
+    (`dir`, `closedPnl`, `tid`) so callers can tell an opening fill from a
+    closing one and dedupe on the venue's permanent trade id.
+    """
+    try:
+        # get_trading_connector, NOT get_connector: the latter does not exist
+        # on UnifiedConnectorService, and the AttributeError surfaced as a 404
+        # that callers could not distinguish from "endpoint not deployed".
+        connector = await connector_service.get_trading_connector(
+            request.account_name, request.connector_name
+        )
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Connector not available: {e}")
+
+    name = (request.connector_name or "").lower()
+    if "hyperliquid" not in name:
+        raise HTTPException(
+            status_code=501,
+            detail=f"account-wide fills not implemented for {request.connector_name}",
+        )
+
+    address = getattr(connector, "hyperliquid_perpetual_address", None) or getattr(
+        connector, "hyperliquid_address", None
+    )
+    if not address:
+        raise HTTPException(
+            status_code=503, detail="connector has no address configured"
+        )
+
+    from hummingbot.connector.derivative.hyperliquid_perpetual import (
+        hyperliquid_perpetual_constants as hl_constants,
+    )
+
+    body = {"type": hl_constants.TRADES_TYPE, "user": address}
+    if request.start_time_ms:
+        # userFillsByTime keeps repeat polls cheap; same shape as userFills.
+        body = {
+            "type": "userFillsByTime",
+            "user": address,
+            "startTime": int(request.start_time_ms),
+        }
+
+    try:
+        raw = await connector._api_post(
+            path_url=hl_constants.ACCOUNT_TRADE_LIST_URL, data=body
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"venue fill feed failed: {e}")
+
+    if not isinstance(raw, list):
+        raise HTTPException(
+            status_code=502,
+            detail=f"unexpected fill payload: {type(raw).__name__}",
+        )
+
+    return {
+        "fills": raw,
+        "count": len(raw),
+        "source": "exchange_raw",
+        "account_name": request.account_name,
+        "connector_name": request.connector_name,
+    }
+
+
 class OrderFillsRequest(BaseModel):
     """One order to fetch venue-side fills for."""
 
