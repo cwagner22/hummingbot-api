@@ -18,6 +18,9 @@ from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import Arbit
 from hummingbot.strategy_v2.executors.data_types import ExecutorConfigBase
 from hummingbot.strategy_v2.executors.dca_executor.data_types import DCAExecutorConfig
 from hummingbot.strategy_v2.executors.dca_executor.dca_executor import DCAExecutor
+from hummingbot.strategy_v2.executors.dca_executor.martingale_executor import (
+    MartingaleDCAExecutor, MartingaleDCAExecutorConfig,
+)
 from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
 from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecutorConfig
 from hummingbot.strategy_v2.executors.grid_executor.grid_executor import GridExecutor
@@ -121,6 +124,14 @@ class ExecutorService:
         "position_executor": (PositionExecutor, PositionExecutorConfig),
         "grid_executor": (GridExecutor, GridExecutorConfig),
         "dca_executor": (DCAExecutor, DCAExecutorConfig),
+        # Custom subclass baked in at image-build time by
+        # patches/martingale_executor.py (see Dockerfile) — a repeating-
+        # martingale DCAExecutor with a standing, re-priced TP limit order.
+        # Registered here so the "martingale_executor" type string
+        # (already accepted by the pydantic Literal discriminator patched
+        # in data_types.py) actually resolves to a real executor class
+        # instead of 400ing with "Invalid executor type".
+        "martingale_executor": (MartingaleDCAExecutor, MartingaleDCAExecutorConfig),
         "arbitrage_executor": (ArbitrageExecutor, ArbitrageExecutorConfig),
         "twap_executor": (TWAPExecutor, TWAPExecutorConfig),
         "xemm_executor": (XEMMExecutor, XEMMExecutorConfig),

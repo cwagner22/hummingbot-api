@@ -35,6 +35,11 @@ services:
       # the 2026-09-10 false-FLAT (healthy 200s silently omitting open HIP-3
       # positions). See the PIVOT PATCH comments in the file.
       - ./patches/hyperliquid_perpetual_derivative.py:/opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/connector/derivative/hyperliquid_perpetual/hyperliquid_perpetual_derivative.py:ro
+      # Exponential backoff on candle backfill/reconnect retries. Upstream
+      # retries every 1s forever, so one rate-limited backfill becomes a
+      # self-sustaining 429 storm on the per-IP limit shared with the
+      # position reads that actually matter (measured 1170 429s in 15min).
+      - ./patches/candles_base.py:/opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/data_feed/candles_feed/candles_base.py:ro
       - ./services/perpetual_trading_service.py:/hummingbot-api/services/perpetual_trading_service.py:ro
       - ./services/accounts_service.py:/hummingbot-api/services/accounts_service.py:ro
       - ./services/market_data_service.py:/hummingbot-api/services/market_data_service.py:ro
