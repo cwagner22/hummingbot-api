@@ -47,6 +47,18 @@ services:
       - ./services/executor_ws_manager.py:/hummingbot-api/services/executor_ws_manager.py:ro
       - ./services/websocket_manager.py:/hummingbot-api/services/websocket_manager.py:ro
       - ./routers/trading.py:/hummingbot-api/routers/trading.py:ro
+      # MOUNT THE WHOLE CALL CHAIN, NOT JUST THE ENTRY POINT (2026-09-11).
+      # routers/trading.py was mounted while the service and repository it
+      # calls stayed baked in the image. The router passed order_ids= to a
+      # stale service that had no such parameter, so EVERY /trading/orders/
+      # search raised TypeError, was swallowed, and returned an empty list --
+      # a silent false "no such order" for every caller. Callers then retried,
+      # which fed a 429 storm, and the connector's order tracker responded to
+      # those 429s by declaring resting orders LOST and cancelling them.
+      # A partially-mounted call chain is worse than none: it fails silently
+      # instead of at import. Mount every file an override touches.
+      - ./services/trading_history_service.py:/hummingbot-api/services/trading_history_service.py:ro
+      - ./database/repositories/order_repository.py:/hummingbot-api/database/repositories/order_repository.py:ro
       - ./routers/rate_oracle.py:/hummingbot-api/routers/rate_oracle.py:ro
       - ./models/rate_oracle.py:/hummingbot-api/models/rate_oracle.py:ro
       # routers/trading.py is mounted below and reads TradeRequest.trigger.

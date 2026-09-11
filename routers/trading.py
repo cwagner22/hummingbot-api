@@ -368,6 +368,32 @@ async def get_orders(
                 for order in orders:
                     order["_cursor_id"] = f"{order.get('timestamp', 0)}:{order.get('client_order_id', '')}"
                 all_orders.extend(orders)
+            except TypeError as e:
+                # A TypeError here is never a per-account data problem: it means
+                # this router is calling a service whose signature does not match
+                # (the classic cause is a partially-mounted call chain, where
+                # routers/trading.py is overridden but the service or repository
+                # it calls is still the image's older copy).
+                #
+                # Swallowing it turned a BROKEN DEPLOYMENT into "this account has
+                # no orders" -- callers then treated live resting orders as gone.
+                # On 2026-09-11 that false-empty drove retry storms that fed a
+                # 429 cascade, and the connector's order tracker reacted by
+                # declaring real orders LOST and cancelling them, including an
+                # unrelated ETH take-profit. Fail loudly instead.
+                logger.error(
+                    f"ORDER LOOKUP IS BROKEN for {account_name}: {e}. "
+                    "This is a deployment/signature mismatch, not an empty "
+                    "result. Refusing to report 'no orders'."
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        f"order lookup misconfigured: {e}. An empty order list "
+                        "would be a false negative, so the request is failed "
+                        "instead."
+                    ),
+                )
             except Exception as e:
                 # Log error but continue with other accounts
                 import logging
@@ -629,6 +655,273 @@ async def get_account_fills(
     return {
         "fills": raw,
         "count": len(raw),
+        "source": "exchange_raw",
+        "account_name": request.account_name,
+        "connector_name": request.connector_name,
+    }
+
+
+class AccountOpenOrdersRequest(BaseModel):
+    """One account to fetch venue-side RESTING orders for."""
+
+    account_name: str
+    connector_name: str
+
+
+@router.post("/accounts/open-orders")
+async def get_account_open_orders(
+    request: AccountOpenOrdersRequest,
+    connector_service=Depends(get_connector_service),
+):
+    """Every RESTING order on an account, straight from the EXCHANGE.
+
+    WHY THIS EXISTS (2026-09-11)
+    ----------------------------
+    Until now there was no way to ask the venue what orders are actually
+    working. The three existing sources all answer a different question:
+
+      * /orders/active  -> connector.in_flight_orders, IN MEMORY. Wiped by
+        every container restart. After a restart it reports zero resting
+        orders for positions that are in fact fully covered.
+      * /orders/search  -> the local Postgres table, which only ever contains
+        orders THIS system placed, and only while they stay in its rolling
+        window.
+      * /accounts/fills -> the venue, but fills only: it cannot see an order
+        that is resting and unfilled, which is exactly what a take-profit is.
+
+    That gap produced a false alarm with live money on it: the martingale
+    coverage guard concluded "position 0.31, covered 0" from the in-memory
+    source alone, after this container had been restarted repeatedly. An
+    absent TP and a forgotten TP were indistinguishable, and the same mistake
+    had already been made once against the ORCL take-profits on 2026-09-10.
+
+    A safety check must never be built on a source that cannot tell "there is
+    no stop" from "I do not remember the stop". This endpoint closes that: it
+    asks the exchange, so a restart changes nothing about the answer.
+
+    Returns the venue's own field names, plus `is_trigger`/`is_reduce_only`
+    so callers can identify protective orders without re-deriving them.
+    """
+    try:
+        connector = await connector_service.get_trading_connector(
+            request.account_name, request.connector_name
+        )
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Connector not available: {e}")
+
+    name = (request.connector_name or "").lower()
+    if "hyperliquid" not in name:
+        raise HTTPException(
+            status_code=501,
+            detail=f"account-wide open orders not implemented for {request.connector_name}",
+        )
+
+    address = getattr(connector, "hyperliquid_perpetual_address", None) or getattr(
+        connector, "hyperliquid_address", None
+    )
+    if not address:
+        raise HTTPException(
+            status_code=503, detail="connector has no address configured"
+        )
+
+    # HIP-3 assets (XYZ:ORCL-USD, XYZ:BRENTOIL-USD, XYZ:SPCX-USD) live on a
+    # separate dex. A bare query returns ONLY base-dex orders, silently
+    # omitting every HIP-3 order -- the exact defect already fixed for
+    # position reads (see _update_positions in the connector patch). Without
+    # the fan-out this endpoint reports "no resting orders" for an account
+    # whose orders are all HIP-3, which is indistinguishable from genuinely
+    # having none, and that is precisely the false-absence this endpoint
+    # exists to eliminate.
+    queries = [None]
+    for dex_info in (getattr(connector, "_dex_markets", None) or []):
+        if isinstance(dex_info, dict):
+            dex_name = dex_info.get("name") or ""
+            if dex_name:
+                queries.append(dex_name)
+
+    raw: list = []
+    failures: list[str] = []
+    for dex in queries:
+        body = {"type": "frontendOpenOrders", "user": address}
+        if dex:
+            body["dex"] = dex
+        try:
+            part = await connector._api_post(path_url="/info", data=body)
+        except Exception as e:
+            failures.append(f"{dex or 'base'}: {e}")
+            continue
+        if isinstance(part, list):
+            raw.extend(part)
+
+    # Never report a partial set as authoritative: a caller checking "does my
+    # position still have a stop?" would read a failed dex fetch as "no stop"
+    # and act on it. Fail loudly instead.
+    if failures and not raw:
+        raise HTTPException(
+            status_code=502,
+            detail=f"venue open-order feed failed: {'; '.join(failures)}",
+        )
+    if failures:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "open-order read INCOMPLETE: "
+                f"{'; '.join(failures)}. Refusing to return a partial order "
+                "list, because a missing order is indistinguishable from a "
+                "cancelled one."
+            ),
+        )
+
+    # Dedupe on the venue's order id: the base query and a dex query can both
+    # return the same order.
+    seen: set = set()
+    deduped = []
+    for o in raw:
+        if not isinstance(o, dict):
+            continue
+        oid = o.get("oid")
+        if oid is not None and oid in seen:
+            continue
+        if oid is not None:
+            seen.add(oid)
+        deduped.append(o)
+    raw = deduped
+
+    orders = []
+    for o in raw:
+        if not isinstance(o, dict):
+            continue
+        orders.append({
+            **o,
+            "is_trigger": bool(o.get("isTrigger")),
+            "is_reduce_only": bool(o.get("reduceOnly")),
+            "side_label": "BUY" if str(o.get("side")) in ("B", "buy") else "SELL",
+        })
+
+    return {
+        "orders": orders,
+        "count": len(orders),
+        "source": "exchange_raw",
+        "account_name": request.account_name,
+        "connector_name": request.connector_name,
+    }
+
+
+class AccountOrderHistoryRequest(BaseModel):
+    """One account to fetch venue-side order history for."""
+
+    account_name: str
+    connector_name: str
+
+
+@router.post("/accounts/order-history")
+async def get_account_order_history(
+    request: AccountOrderHistoryRequest,
+    connector_service=Depends(get_connector_service),
+):
+    """Every order on an account with its FINAL STATUS, straight from the venue.
+
+    WHY THIS EXISTS (2026-09-11)
+    ----------------------------
+    When an order is gone, nothing here could say WHY. /accounts/open-orders
+    shows what is resting, /accounts/fills shows what filled -- an order that
+    was cancelled appears in neither, so "cancelled by the bot", "cancelled by
+    hand", "rejected by the venue" and "never accepted" were indistinguishable.
+
+    That ambiguity is not academic: it is the difference between a system that
+    cancelled a user's resting bids and a system that never placed them.
+    Attribution has to come from the venue, because the local order table only
+    contains what this system placed and only for as long as it stays in a
+    rolling window.
+
+    historicalOrders carries `status` (filled / canceled / rejected / open /
+    triggered) and `statusTimestamp`, so a caller can say exactly when an order
+    died and line that up against deploys, restarts and bot actions.
+    """
+    try:
+        connector = await connector_service.get_trading_connector(
+            request.account_name, request.connector_name
+        )
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Connector not available: {e}")
+
+    name = (request.connector_name or "").lower()
+    if "hyperliquid" not in name:
+        raise HTTPException(
+            status_code=501,
+            detail=f"order history not implemented for {request.connector_name}",
+        )
+
+    address = getattr(connector, "hyperliquid_perpetual_address", None) or getattr(
+        connector, "hyperliquid_address", None
+    )
+    if not address:
+        raise HTTPException(
+            status_code=503, detail="connector has no address configured"
+        )
+
+    # Same HIP-3 dex fan-out as open-orders: a bare query sees only base-dex
+    # orders, so every XYZ:* order would look like it never existed.
+    queries = [None]
+    for dex_info in (getattr(connector, "_dex_markets", None) or []):
+        if isinstance(dex_info, dict):
+            dex_name = dex_info.get("name") or ""
+            if dex_name:
+                queries.append(dex_name)
+
+    raw: list = []
+    failures: list[str] = []
+    for dex in queries:
+        body = {"type": "historicalOrders", "user": address}
+        if dex:
+            body["dex"] = dex
+        try:
+            part = await connector._api_post(path_url="/info", data=body)
+        except Exception as e:
+            failures.append(f"{dex or 'base'}: {e}")
+            continue
+        if isinstance(part, list):
+            raw.extend(part)
+
+    if failures and not raw:
+        raise HTTPException(
+            status_code=502,
+            detail=f"venue order-history feed failed: {'; '.join(failures)}",
+        )
+
+    out = []
+    seen: set = set()
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        inner = row.get("order")
+        order = inner if isinstance(inner, dict) else row
+        oid = order.get("oid")
+        if oid is not None and oid in seen:
+            continue
+        if oid is not None:
+            seen.add(oid)
+        out.append({
+            "oid": oid,
+            "cloid": order.get("cloid"),
+            "coin": order.get("coin"),
+            "side_label": "BUY" if str(order.get("side")) in ("B", "buy") else "SELL",
+            "sz": order.get("sz"),
+            "origSz": order.get("origSz"),
+            "limitPx": order.get("limitPx"),
+            "triggerPx": order.get("triggerPx"),
+            "isTrigger": order.get("isTrigger"),
+            "reduceOnly": order.get("reduceOnly"),
+            "orderType": order.get("orderType"),
+            "timestamp": order.get("timestamp"),
+            "status": row.get("status"),
+            "statusTimestamp": row.get("statusTimestamp"),
+        })
+
+    return {
+        "orders": out,
+        "count": len(out),
+        "partial_failures": failures,
         "source": "exchange_raw",
         "account_name": request.account_name,
         "connector_name": request.connector_name,
