@@ -93,6 +93,16 @@ services:
       # Point psutil at the mounted host paths (see volumes above)
       - HOST_PROC=/host/proc
       - HOST_DISK_PATH=/host/disk-probe
+      # OURS: on a segfault, faulthandler dumps the Python traceback of every
+      # thread to stderr (-> docker logs) before the core is written, so the
+      # crashing code path is visible without gdb. Zero runtime cost.
+      - PYTHONFAULTHANDLER=1
+      # DIAGNOSTIC (2026-09-24, temporary): CPython memory debug hooks to catch
+      # the native heap corruption behind the recurring segfaults (Sep 13/21/23,
+      # still happening on --loop asyncio). Detects buffer over/underruns and
+      # use-after-free at free time and aborts with the offending block. Costs
+      # CPU + RAM — REMOVE once the corrupting library is identified.
+      - PYTHONMALLOC=debug
     extra_hosts:
       # Map host.docker.internal to host gateway for Linux compatibility
       # On macOS/Windows, Docker Desktop provides this automatically
