@@ -825,6 +825,19 @@ class UnifiedConnectorService:
                     connector._lost_orders_update_polling_loop()
                 )
 
+            # OURS: perpetual funding-info reader. PerpetualDerivativePyBase.start_network()
+            # starts this, but this method replaces start_network() for exchange
+            # connectors and never did. The order book data source still subscribes to
+            # the funding/mark-price stream (Hyperliquid `activeAssetCtx`, ~1 msg/s per
+            # streamed coin) and puts every message into an unbounded asyncio.Queue;
+            # with no reader the queue grows forever (~44 MB/hr with 4 coins streamed).
+            # Cancelled by connector.stop_network() in _stop_connector_network().
+            if isinstance(connector, PerpetualDerivativePyBase):
+                connector._perpetual_trading.start()
+                connector._funding_info_listener_task = safe_ensure_future(
+                    self._run_funding_info_reader(connector)
+                )
+
             # For gateway connectors, call start_network() which handles chain/network detection
             if hasattr(connector, 'start_network') and not hasattr(connector, '_trading_rules_polling_loop'):
                 await connector.start_network()
@@ -838,6 +851,29 @@ class UnifiedConnectorService:
         except Exception as e:
             logger.error(f"Error starting connector network: {e}")
             raise
+
+    async def _run_funding_info_reader(self, connector: PerpetualDerivativePyBase):
+        """Consume the connector's funding-info queue for the connector's lifetime.
+
+        Runs the connector's own reader (_init_funding_info, then the data source's
+        listen_for_funding_info loop). If that reader ever exits, the queue is still
+        drained and the messages discarded, so a failed funding init can never turn
+        back into unbounded queue growth.
+        """
+        name = type(connector).__name__
+        try:
+            await connector._listen_for_funding_info()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Funding info reader stopped for {name}: {e!r} - draining its queue instead")
+        data_source = getattr(connector, "_orderbook_ds", None)
+        queue_key = getattr(data_source, "_funding_info_messages_queue_key", None)
+        if data_source is None or queue_key is None:
+            return
+        queue = data_source._message_queue[queue_key]
+        while True:
+            await queue.get()
 
     async def _stop_connector_network(self, connector: ConnectorBase):
         """Stop connector network tasks."""
