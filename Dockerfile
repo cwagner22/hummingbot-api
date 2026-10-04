@@ -46,6 +46,7 @@ COPY bots/scripts ./bots/scripts
 # dca_executor.py (stock is left untouched). It is registered under the
 # "martingale_executor" key in services/executor_service.py.
 COPY patches/martingale_executor.py /opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/strategy_v2/executors/dca_executor/martingale_executor.py
+COPY patches/martingale_data_types.py /opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/strategy_v2/executors/dca_executor/martingale_data_types.py
 
 # Replace the stock bybit_perpetual_derivative.py: fixes a dimensionally-wrong
 # unrealized_pnl formula in the WS position-update path (was multiplying the
@@ -81,6 +82,26 @@ old='type: Literal[\"position_executor\", \"dca_executor\", \"grid_executor\", \
 new='type: Literal[\"position_executor\", \"dca_executor\", \"grid_executor\", \"order_executor\",\n                  \"xemm_executor\", \"arbitrage_executor\", \"twap_executor\", \"lp_executor\",\n                  \"martingale_executor\"]'; \
 open(path,'w').write(src.replace(old,new)); \
 print('data_types patched') \
+"
+
+# Add MartingaleDCAExecutorConfig to ExecutorInfo's discriminated union.
+# The Literal patch above only lets the *config* accept the type string;
+# ExecutorInfo.config is a separate `Union[...] Field(discriminator="type")`
+# that never listed martingale, so every executor.executor_info raised
+# ValidationError ("Input tag 'martingale_executor' ... does not match") —
+# WS push loops errored every ~2s and GET /executors/{id} always 500'd.
+RUN python3 -c "\
+path='/opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/strategy_v2/models/executors_info.py'; \
+src=open(path).read(); \
+old='TWAPExecutorConfig, LPExecutorConfig]'; \
+assert src.count(old) == 1, 'AnyExecutorConfig union not found - upstream may have changed'; \
+imp='from hummingbot.strategy_v2.executors.dca_executor.martingale_data_types import MartingaleDCAExecutorConfig\n'; \
+src=src.replace(old, 'TWAPExecutorConfig, LPExecutorConfig, MartingaleDCAExecutorConfig]'); \
+anchor='from hummingbot.strategy_v2.executors.dca_executor.data_types import DCAExecutorConfig\n'; \
+assert anchor in src, 'DCAExecutorConfig import anchor not found'; \
+src=src.replace(anchor, anchor + imp); \
+open(path,'w').write(src); \
+print('executors_info union patched') \
 "
 
 # Disable Hyperliquid builder-fee injection: BUILDER_SUPPORTED=True makes every order carry

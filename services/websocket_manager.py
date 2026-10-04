@@ -191,7 +191,7 @@ class WebSocketManager:
                     feed = await self._market_data_service.get_candles_feed(config)
                     if not feed.ready:
                         continue
-                    df = feed.candles_df
+                    df = await asyncio.to_thread(lambda: feed.candles_df)
                     if df is None or df.empty:
                         continue
                     latest_ts = float(df["timestamp"].iloc[-1])

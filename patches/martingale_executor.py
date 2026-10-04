@@ -53,11 +53,12 @@ from hummingbot.core.event.events import OrderFilledEvent
 from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy_v2.executors.dca_executor.dca_executor import DCAExecutor
 from hummingbot.strategy_v2.executors.dca_executor.data_types import DCAExecutorConfig, DCAMode
-from typing import Literal
-
-
-class MartingaleDCAExecutorConfig(DCAExecutorConfig):
-    type: Literal["martingale_executor"] = "martingale_executor"
+# Config lives in its own module so ExecutorInfo's union can import it without
+# a circular import (see martingale_data_types.py). Re-exported here so
+# `from ...martingale_executor import MartingaleDCAExecutorConfig` keeps working.
+from hummingbot.strategy_v2.executors.dca_executor.martingale_data_types import (  # noqa: F401
+    MartingaleDCAExecutorConfig,
+)
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
