@@ -9,9 +9,6 @@ services:
     # OURS: uvloop 0.22.1 segfaults under connection churn (MagicSack/uvloop#706).
     # Force the stock asyncio loop. Overrides the image's default entrypoint.
     entrypoint: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--loop", "asyncio"]
-    # OURS: allow core dumps so a future segfault leaves something to debug.
-    ulimits:
-      core: -1
     ports:
       # SEC: loopback by default — this API holds exchange credentials and can move funds,
       # and it was being scanned by external hosts when published on 0.0.0.0. Set API_BIND
@@ -47,6 +44,8 @@ services:
       - ./services/executor_ws_manager.py:/hummingbot-api/services/executor_ws_manager.py:ro
       - ./services/websocket_manager.py:/hummingbot-api/services/websocket_manager.py:ro
       - ./routers/trading.py:/hummingbot-api/routers/trading.py:ro
+      - ./services/unified_connector_service.py:/hummingbot-api/services/unified_connector_service.py:ro
+      - ./patches/martingale_executor.py:/opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/strategy_v2/executors/dca_executor/martingale_executor.py:ro
       # MOUNT THE WHOLE CALL CHAIN, NOT JUST THE ENTRY POINT (2026-09-11).
       # routers/trading.py was mounted while the service and repository it
       # calls stayed baked in the image. The router passed order_ids= to a
@@ -97,12 +96,6 @@ services:
       # thread to stderr (-> docker logs) before the core is written, so the
       # crashing code path is visible without gdb. Zero runtime cost.
       - PYTHONFAULTHANDLER=1
-      # DIAGNOSTIC (2026-09-24, temporary): CPython memory debug hooks to catch
-      # the native heap corruption behind the recurring segfaults (Sep 13/21/23,
-      # still happening on --loop asyncio). Detects buffer over/underruns and
-      # use-after-free at free time and aborts with the offending block. Costs
-      # CPU + RAM — REMOVE once the corrupting library is identified.
-      - PYTHONMALLOC=debug
     extra_hosts:
       # Map host.docker.internal to host gateway for Linux compatibility
       # On macOS/Windows, Docker Desktop provides this automatically

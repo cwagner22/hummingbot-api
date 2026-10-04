@@ -49,7 +49,7 @@ def test_long_tp_is_above_entry_and_alo():
     try:
         price, side, otype = ex._tp_price_and_side()
         assert side == TradeType.SELL
-        assert otype == OrderType.LIMIT_MAKER          # LONG close sells above -> ALO ok
+        assert otype == OrderType.LIMIT               # GTC LIMIT for both sides
         assert price == pytest.approx(Decimal("200") * Decimal("1.025"))
     finally:
         del type(ex).current_position_average_price
@@ -78,6 +78,13 @@ class _FakeTracked:
     def __init__(self, order_id, is_open):
         self.order_id = order_id
         self.order = _FakeOrder(is_open)
+
+
+class _FakeEntry:
+    """An entry (base/safety) TrackedOrder: InFlightOrder amount + fill state."""
+    def __init__(self, amount, filled=False, executed=None):
+        self.order = SimpleNamespace(amount=amount, is_filled=filled)
+        self.executed_amount_base = executed if executed is not None else (amount if filled else Decimal("0"))
 
 
 def test_control_tp_with_live_standing_order_transitions_to_shutting_down():
@@ -150,9 +157,11 @@ def test_refresh_cancels_old_tp_then_places_one_new():
         cancel=lambda connector_name, trading_pair, order_id: cancelled.append(order_id)
     )
     ex._close_orders = [_FakeTracked("old_tp", is_open=True)]
+    ex._open_orders = [_FakeEntry(Decimal("1.0"), filled=True)]
     ex.connectors = {
         "hyperliquid_perpetual": SimpleNamespace(
-            trading_rules={"XYZ:SPCX-USD": SimpleNamespace(min_order_size=Decimal("0.001"))}
+            trading_rules={"XYZ:SPCX-USD": SimpleNamespace(min_order_size=Decimal("0.001"))},
+            account_positions={},
         )
     }
 
@@ -185,3 +194,57 @@ def test_refresh_noop_when_no_position():
         assert placed == []        # nothing placed without an open position
     finally:
         del type(ex).open_filled_amount
+
+
+# ── _refresh_standing_tp_order: TP SIZE across the three source-disagreement cases ──
+
+def _tp_size(tracked, exchange, entries):
+    """Run a refresh for a LONG and return the size of the TP it places."""
+    ex = _make_executor(TradeType.BUY, avg_entry=Decimal("0.0971"))
+    type(ex).current_position_average_price = property(lambda s: s._avg_entry)
+    type(ex).open_filled_amount = property(lambda s: tracked)
+    type(ex).close_filled_amount = property(lambda s: Decimal("0"))
+    ex._strategy = SimpleNamespace(cancel=lambda **k: None)
+    ex._close_orders = []
+    ex._open_orders = entries
+    ex.connectors = {
+        "hyperliquid_perpetual": SimpleNamespace(
+            trading_rules={"XYZ:SPCX-USD": SimpleNamespace(min_order_size=Decimal("1"))},
+            account_positions={"XYZ:SPCX-USD": SimpleNamespace(amount=exchange)},
+        )
+    }
+    placed = []
+    ex.place_order = lambda **k: placed.append(k) or "tp"
+    try:
+        ex._refresh_standing_tp_order()
+    finally:
+        del type(ex).current_position_average_price
+        del type(ex).open_filled_amount
+        del type(ex).close_filled_amount
+    assert len(placed) == 1
+    return placed[0]["amount"]
+
+
+def test_tp_size_ignores_stale_position_from_previous_cycle():
+    # SKY 2026-10-04: new cycle's base order filled 1,193, but the connector
+    # still held the closed cycle's 3,239. TP must be 1,193, not 3,239.
+    entries = [_FakeEntry(Decimal("1193"), filled=True)] + [_FakeEntry(Decimal("1300")) for _ in range(6)]
+    assert _tp_size(Decimal("1193"), Decimal("3239"), entries) == Decimal("1193")
+
+
+def test_tp_size_covers_fill_the_tracker_dropped():
+    # DATA INTEGRITY case: safety order 1 FILLED on the venue but its fill event
+    # was dropped (executed 0). The exchange position (2,493) is the truth.
+    entries = [
+        _FakeEntry(Decimal("1193"), filled=True),
+        _FakeEntry(Decimal("1300"), filled=True, executed=Decimal("0")),
+        _FakeEntry(Decimal("1400")),
+    ]
+    assert _tp_size(Decimal("1193"), Decimal("2493"), entries) == Decimal("2493")
+
+
+def test_tp_size_covers_exchange_lagging_fast_fills():
+    # Two fills inside one 5s poll: exchange still shows only the base (1,193),
+    # the executor already counted both (2,493). TP must use the larger.
+    entries = [_FakeEntry(Decimal("1193"), filled=True), _FakeEntry(Decimal("1300"), filled=True)]
+    assert _tp_size(Decimal("2493"), Decimal("1193"), entries) == Decimal("2493")

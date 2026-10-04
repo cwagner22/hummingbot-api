@@ -205,6 +205,20 @@ class MartingaleDCAExecutor(DCAExecutor):
         connector = self.connectors[self.config.connector_name]
         pos = connector.account_positions.get(self.config.trading_pair)
         exchange_amount = abs(pos.amount) if pos is not None else Decimal("0")
+        # The exchange size can also be stale-LARGE: right after a cycle's TP
+        # fills and the next cycle deploys, account_positions can still hold the
+        # closed cycle's size for a few seconds (SKY 2026-10-04: 3,239 from the
+        # closed cycle vs 1,193 held, TP placed 2.7x oversized). This executor
+        # always starts on a flat position (the watcher refuses to deploy over an
+        # open one), so the real position can never exceed what this executor's
+        # own entry orders have filled. Cap the exchange size at that. A FILLED
+        # entry order counts at its full size even if its fill events were
+        # dropped, which is the case the exchange read exists for.
+        filled_cap = sum(
+            (o.order.amount if o.order is not None and o.order.is_filled else o.executed_amount_base)
+            for o in self._open_orders
+        )
+        exchange_amount = min(exchange_amount, filled_cap)
         tracked_amount = self.open_filled_amount - self.close_filled_amount
         delta_amount = max(exchange_amount, tracked_amount)
         min_order_size = self.connectors[self.config.connector_name].trading_rules[
