@@ -92,10 +92,6 @@ services:
       # Point psutil at the mounted host paths (see volumes above)
       - HOST_PROC=/host/proc
       - HOST_DISK_PATH=/host/disk-probe
-      # OURS: on a segfault, faulthandler dumps the Python traceback of every
-      # thread to stderr (-> docker logs) before the core is written, so the
-      # crashing code path is visible without gdb. Zero runtime cost.
-      - PYTHONFAULTHANDLER=1
     extra_hosts:
       # Map host.docker.internal to host gateway for Linux compatibility
       # On macOS/Windows, Docker Desktop provides this automatically
