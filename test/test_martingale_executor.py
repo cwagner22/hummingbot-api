@@ -248,3 +248,161 @@ def test_tp_size_covers_exchange_lagging_fast_fills():
     # the executor already counted both (2,493). TP must use the larger.
     entries = [_FakeEntry(Decimal("1193"), filled=True), _FakeEntry(Decimal("1300"), filled=True)]
     assert _tp_size(Decimal("2493"), Decimal("1193"), entries) == Decimal("2493")
+
+
+# ── TP re-price must not race HL's order registration (LINK 2026-10-22) ────────
+#
+# A burst of partial SO fills used to cancel+replace the TP once per fill, so a
+# cancel landed on a TP HL had not registered yet ("order not found"), the old TP
+# stayed resting and the correct-size one never survived. The fix: never cancel
+# an order younger than TP_SETTLE_SECONDS (coalesce the burst into one re-price)
+# and verify the TP is really resting at the right size afterwards.
+
+import asyncio
+from hummingbot.strategy_v2.executors.dca_executor.dca_executor import DCAExecutor
+
+
+class _Clock:
+    def __init__(self):
+        self.t = 0.0
+
+
+class _Harness:
+    """Executor + fake venue that records order age at cancel time."""
+
+    def __init__(self, monkeypatch, filled=Decimal("0")):
+        self.clock = _Clock()
+        self.placed = []          # (ts, id, amount)
+        self.cancels = []         # (ts, id, age_at_cancel)
+        self.birth = {}
+        self.filled = filled
+        ex = _make_executor(TradeType.BUY, avg_entry=Decimal("12.2"))
+        ex._status = RunnableStatus.RUNNING
+        ex._strategy = SimpleNamespace(cancel=self._cancel, current_timestamp=0.0)
+        ex._close_orders = []
+        ex._open_orders = []
+        ex.connectors = {"hyperliquid_perpetual": SimpleNamespace(
+            trading_rules={"XYZ:SPCX-USD": SimpleNamespace(min_order_size=Decimal("0.1"))},
+            account_positions={})}
+        ex.place_order = self._place
+        monkeypatch.setattr(MartingaleDCAExecutor, "current_position_average_price",
+                            property(lambda s: s._avg_entry), raising=False)
+        monkeypatch.setattr(MartingaleDCAExecutor, "open_filled_amount",
+                            property(lambda s: self.filled), raising=False)
+        monkeypatch.setattr(MartingaleDCAExecutor, "close_filled_amount",
+                            property(lambda s: Decimal("0")), raising=False)
+
+        async def _noop(self_):
+            return None
+        monkeypatch.setattr(DCAExecutor, "control_task", _noop)
+        self.ex = ex
+        self.n = 0
+
+    def now(self, t):
+        self.clock.t = t
+        self.ex._strategy.current_timestamp = t
+
+    def _place(self, **kw):
+        self.n += 1
+        oid = f"tp{self.n}"
+        self.placed.append((self.clock.t, oid, kw["amount"]))
+        self.birth[oid] = self.clock.t
+        order = SimpleNamespace(amount=kw["amount"], executed_amount_base=Decimal("0"), is_open=True)
+        self._last_order = order
+        self.ex._pending_order = order
+        return oid
+
+    def _cancel(self, connector_name, trading_pair, order_id):
+        self.cancels.append((self.clock.t, order_id, self.clock.t - self.birth[order_id]))
+
+    def fill(self, amount):
+        """One partial entry fill landing now, then the fill handler runs."""
+        self.filled += amount
+        self.ex._open_orders = [SimpleNamespace(
+            order=SimpleNamespace(amount=self.filled, is_filled=True),
+            executed_amount_base=self.filled)]
+        self.ex._request_tp_refresh()
+        # attach the in-flight order object to the newly tracked TP
+        if self.ex._close_orders and getattr(self.ex._close_orders[-1], "order", None) is None:
+            self.ex._close_orders[-1].order = self.ex._pending_order
+
+    def tick(self):
+        asyncio.run(self.ex.control_task())
+        if self.ex._close_orders and getattr(self.ex._close_orders[-1], "order", None) is None:
+            self.ex._close_orders[-1].order = self.ex._pending_order
+
+
+def test_burst_of_fills_never_cancels_an_unregistered_tp(monkeypatch):
+    h = _Harness(monkeypatch)
+    # LINK 15:09:09-10 — 22 partial fills of ~1.6 inside ~1 second
+    h.now(0.0)
+    h.fill(Decimal("23.4"))
+    for i in range(1, 15):
+        h.now(i * 0.07)
+        h.fill(Decimal("1.6"))
+    assert all(age >= 2.0 for _, _, age in h.cancels), h.cancels   # no cancel of a young TP
+    h.now(2.5)
+    h.tick()
+    assert all(age >= 2.0 for _, _, age in h.cancels), h.cancels
+    # final resting TP covers the whole position
+    assert h.placed[-1][2] == Decimal("23.4") + Decimal("1.6") * 14
+    assert len(h.placed) == 2        # first fill immediate, burst coalesced into one re-price
+
+
+def test_first_fill_places_tp_immediately(monkeypatch):
+    h = _Harness(monkeypatch)
+    h.now(10.0)
+    h.fill(Decimal("8.26"))
+    assert len(h.placed) == 1 and h.placed[0][2] == Decimal("8.26")
+
+
+def test_verify_replaces_tp_that_is_not_resting_at_full_size(monkeypatch):
+    # LINK end state: position 45.0, only a 31.4 TP resting
+    h = _Harness(monkeypatch, filled=Decimal("45.0"))
+    h.ex._open_orders = [SimpleNamespace(order=SimpleNamespace(amount=Decimal("45.0"), is_filled=True),
+                                         executed_amount_base=Decimal("45.0"))]
+    h.now(100.0)
+    h.ex._tp_last_placed_ts = 90.0
+    old = SimpleNamespace(order_id="old", order=SimpleNamespace(
+        amount=Decimal("31.4"), executed_amount_base=Decimal("0"), is_open=True))
+    h.birth["old"] = 0.0
+    h.ex._close_orders = [old]
+    h.tick()
+    assert [c[1] for c in h.cancels] == ["old"]
+    assert h.placed[-1][2] == Decimal("45.0")
+
+
+def test_verify_leaves_a_fully_covered_position_alone(monkeypatch):
+    h = _Harness(monkeypatch, filled=Decimal("45.0"))
+    h.now(100.0)
+    h.ex._tp_last_placed_ts = 90.0
+    h.ex._close_orders = [SimpleNamespace(order_id="ok", order=SimpleNamespace(
+        amount=Decimal("45.0"), executed_amount_base=Decimal("0"), is_open=True))]
+    h.tick()
+    assert h.placed == [] and h.cancels == []
+
+
+def test_verify_does_not_replace_tp_when_position_just_closed(monkeypatch):
+    # TP filled: tracked remaining is 0 even if the exchange read is stale-large
+    h = _Harness(monkeypatch, filled=Decimal("45.0"))
+    monkeypatch.setattr(MartingaleDCAExecutor, "close_filled_amount",
+                        property(lambda s: Decimal("45.0")), raising=False)
+    h.now(100.0)
+    h.ex._tp_last_placed_ts = 90.0
+    h.ex._close_orders = [SimpleNamespace(order_id="filled", order=SimpleNamespace(
+        amount=Decimal("45.0"), executed_amount_base=Decimal("45.0"), is_open=False))]
+    h.tick()
+    assert h.placed == []
+
+
+def test_verify_retries_are_bounded(monkeypatch):
+    h = _Harness(monkeypatch, filled=Decimal("45.0"))
+    h.ex._open_orders = [SimpleNamespace(order=SimpleNamespace(amount=Decimal("45.0"), is_filled=True),
+                                         executed_amount_base=Decimal("45.0"))]
+    h.ex._tp_last_placed_ts = 0.0
+    h.ex._close_orders = []
+    for i in range(1, 12):           # TP never shows up as resting
+        h.now(i * 10.0)
+        h.tick()
+        h.ex._close_orders = []      # venue never accepts it
+    assert len(h.placed) == 3        # MAX retries, then stops hammering

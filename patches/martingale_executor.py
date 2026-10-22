@@ -133,6 +133,21 @@ class MartingaleDCAExecutor(DCAExecutor):
 
     # ── standing TP placement on each open-order fill ──────────────────────────
 
+    # A TP must be at least this old before it may be cancelled. HL answers a
+    # cancel for an order it has not registered yet with "order not found", the
+    # old TP then stays resting and the replacement is lost (LINK 2026-10-22:
+    # a burst of ~22 partial SO fills inside 1s re-priced the TP 7 times; four
+    # cancels failed, the 31.4 TP survived on a 45.0 position).
+    TP_SETTLE_SECONDS = 2.0
+    # After a re-price, check the TP is really resting at full size and re-place
+    # it if not. Bounded so a venue that keeps refusing is not hammered.
+    TP_VERIFY_SECONDS = 6.0
+    TP_VERIFY_MAX_RETRIES = 3
+
+    _tp_last_placed_ts: Optional[float] = None
+    _tp_refresh_due: Optional[float] = None
+    _tp_verify_retries: int = 0
+
     def process_order_filled_event(self, event_tag: int, market: ConnectorBase, event: OrderFilledEvent):
         super().process_order_filled_event(event_tag, market, event)
         # Only refresh the standing TP when an *open* (base/SO) order filled and
@@ -140,7 +155,72 @@ class MartingaleDCAExecutor(DCAExecutor):
         if (self.status == RunnableStatus.RUNNING
                 and self.config.take_profit
                 and event.order_id in [o.order_id for o in self._open_orders]):
-            self._refresh_standing_tp_order()
+            self._request_tp_refresh()
+
+    def _now(self) -> Optional[float]:
+        return getattr(getattr(self, "_strategy", None), "current_timestamp", None)
+
+    def _request_tp_refresh(self):
+        """Re-price the TP now if the last one is old enough to cancel safely,
+        otherwise coalesce into a single re-price at last_placed + settle."""
+        now = self._now()
+        last = self._tp_last_placed_ts
+        if now is None or last is None or now - last >= self.TP_SETTLE_SECONDS:
+            self._tp_refresh_due = None
+            self._place_standing_tp(now)
+        else:
+            self._tp_refresh_due = last + self.TP_SETTLE_SECONDS
+
+    def _place_standing_tp(self, now: Optional[float]):
+        self._refresh_standing_tp_order()
+        if now is not None:
+            self._tp_last_placed_ts = now
+
+    def _tp_resting_amount(self) -> Decimal:
+        total = Decimal("0")
+        for tracked in self._close_orders:
+            order = tracked.order
+            if order is not None and order.is_open:
+                total += order.amount - order.executed_amount_base
+        return total
+
+    async def control_task(self):
+        await super().control_task()
+        if self.status == RunnableStatus.RUNNING and self.config.take_profit:
+            self._service_standing_tp()
+
+    def _service_standing_tp(self):
+        """Flush a coalesced re-price, then verify the TP is resting at full size."""
+        now = self._now()
+        if now is None:
+            return
+        due = self._tp_refresh_due
+        if due is not None:
+            if now >= due:
+                self._tp_refresh_due = None
+                self._place_standing_tp(now)
+            return
+        last = self._tp_last_placed_ts
+        if last is None or now - last < self.TP_VERIFY_SECONDS:
+            return
+        # Synchronous fill accounting only: the REST-polled exchange size can be
+        # stale-large right after the TP fills and must never trigger a re-place.
+        needed = self.open_filled_amount - self.close_filled_amount
+        min_order_size = self.connectors[self.config.connector_name].trading_rules[
+            self.config.trading_pair].min_order_size
+        if needed < min_order_size:
+            return
+        resting = self._tp_resting_amount()
+        if resting >= needed - min_order_size:
+            self._tp_verify_retries = 0
+            return
+        if self._tp_verify_retries >= self.TP_VERIFY_MAX_RETRIES:
+            return
+        self._tp_verify_retries += 1
+        self.logger().warning(
+            f"Standing TP not resting at full size (resting={resting} needed={needed}) — "
+            f"re-placing (attempt {self._tp_verify_retries}/{self.TP_VERIFY_MAX_RETRIES})")
+        self._place_standing_tp(now)
 
     def _tp_price_and_side(self):
         """Return (tp_price, close_side, order_type) for the current average entry.
