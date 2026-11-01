@@ -191,7 +191,10 @@ class WebSocketManager:
                     feed = await self._market_data_service.get_candles_feed(config)
                     if not feed.ready:
                         continue
-                    df = await asyncio.to_thread(lambda: feed.candles_df)
+                    # Read on the event loop, where the feed's deque is written. Reading it from a worker
+                    # thread raced the feed's own appends/clears ("deque mutated during iteration"), and
+                    # that RuntimeError was taken for a client disconnect: the subscription died silently.
+                    df = feed.candles_df
                     if df is None or df.empty:
                         continue
                     latest_ts = float(df["timestamp"].iloc[-1])
@@ -215,7 +218,7 @@ class WebSocketManager:
                             "data": last_record,
                             "timestamp": time.time(),
                         })
-                except (WebSocketDisconnect, _ClientDisconnected, RuntimeError, ConnectionError):
+                except (WebSocketDisconnect, _ClientDisconnected, ConnectionError):
                     logger.info(f"WebSocket disconnected, stopping candles push [{sub.subscription_id}]")
                     break
                 except Exception as e:
@@ -248,7 +251,7 @@ class WebSocketManager:
                         "data": {"bids": bids, "asks": asks},
                         "timestamp": time.time(),
                     })
-                except (WebSocketDisconnect, _ClientDisconnected, RuntimeError, ConnectionError):
+                except (WebSocketDisconnect, _ClientDisconnected, ConnectionError):
                     logger.info(f"WebSocket disconnected, stopping order book push [{sub.subscription_id}]")
                     break
                 except Exception as e:
@@ -304,7 +307,7 @@ class WebSocketManager:
                         "data": trades,
                         "timestamp": time.time(),
                     })
-                except (WebSocketDisconnect, _ClientDisconnected, RuntimeError, ConnectionError):
+                except (WebSocketDisconnect, _ClientDisconnected, ConnectionError):
                     logger.info(f"WebSocket disconnected, stopping trades push [{sub.subscription_id}]")
                     break
                 except Exception as e:
@@ -316,7 +319,12 @@ class WebSocketManager:
 
     @staticmethod
     async def _send_json(websocket: WebSocket, data: dict):
-        await websocket.send_json(data)
+        """Send, turning Starlette's send-after-close RuntimeError into ConnectionError: only a failed SEND
+        means the client is gone, so the push loops stop on that and nothing else."""
+        try:
+            await websocket.send_json(data)
+        except RuntimeError as e:
+            raise ConnectionError(str(e)) from e
 
     @staticmethod
     async def _send_error(websocket: WebSocket, message: str):
