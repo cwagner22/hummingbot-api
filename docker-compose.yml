@@ -32,6 +32,10 @@ services:
       # the 2026-09-10 false-FLAT (healthy 200s silently omitting open HIP-3
       # positions). See the PIVOT PATCH comments in the file.
       - ./patches/hyperliquid_perpetual_derivative.py:/opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/connector/derivative/hyperliquid_perpetual/hyperliquid_perpetual_derivative.py:ro
+      # Hyperliquid trigger orders (stops): sign the trigger keys in the SDK's order (isMarket, triggerPx,
+      # tpsl). The stock order makes every stop's signature recover to a random wallet ("User or API Wallet
+      # ... does not exist"). See the PIVOT PATCH comment in the file.
+      - ./patches/hyperliquid_perpetual_web_utils.py:/opt/conda/envs/hummingbot-api/lib/python3.12/site-packages/hummingbot/connector/derivative/hyperliquid_perpetual/hyperliquid_perpetual_web_utils.py:ro
       # Exponential backoff on candle backfill/reconnect retries. Upstream
       # retries every 1s forever, so one rate-limited backfill becomes a
       # self-sustaining 429 storm on the per-IP limit shared with the
