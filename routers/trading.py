@@ -563,12 +563,118 @@ async def _raw_venue_fills(connector, request) -> Optional[dict]:
     return None
 
 
+_BYBIT_FILL_TYPES = {"Trade", "AdlTrade", "BustTrade"}   # execution types that move the position (not "Funding")
+_BYBIT_QUOTES = ("USDT", "USDC", "PERP")
+_BYBIT_WINDOW_MS = 7 * 86400 * 1000 - 1                      # Bybit's limit between startTime and endTime
+_BYBIT_MAX_WINDOWS = 60
+
+
+def _bybit_coin(symbol: str) -> str:
+    """'BTCUSDT' -> 'BTC' (the base asset, the same key a Hyperliquid fill's `coin` carries)."""
+    for q in _BYBIT_QUOTES:
+        if symbol.endswith(q) and len(symbol) > len(q):
+            return symbol[: -len(q)]
+    return symbol
+
+
+def bybit_fills_as_venue_shape(executions: list) -> list:
+    """Bybit executions mapped to the fill shape Hyperliquid's feed has: `dir`, `startPosition`, `closedPnl`.
+
+    Bybit's execution list carries neither the position before a fill nor a per-fill realised P&L, so both are
+    derived here by walking each symbol's executions in time order:
+      * `closedSize` (Bybit's own field) says how much of the fill closed position: 0 opens, all of it closes, part
+        of it flips. A first fill that closes size shows the position that already existed before the window.
+      * `closedPnl` is the gross P&L of the closed part against the running average entry (fees are separate, in
+        `fee`). It is None when the entry the fill closed is not in the window.
+    Returns fills oldest first.
+    """
+    rows = [e for e in executions if (e.get("execType") or "Trade") in _BYBIT_FILL_TYPES]
+    rows.sort(key=lambda e: (int(e["execTime"]), int(e.get("seq") or 0), str(e["execId"])))
+    state: dict = {}
+    out = []
+    for e in rows:
+        sym = e["symbol"]
+        qty, px, buy = float(e["execQty"]), float(e["execPrice"]), e["side"] == "Buy"
+        f = 1.0 if buy else -1.0
+        closed = min(max(float(e.get("closedSize") or 0), 0.0), qty)
+        st = state.get(sym)
+        if st is None:
+            st = state[sym] = {"pos": -f * closed, "avg": None}
+        pos, avg = st["pos"], st["avg"]
+        held = "Long" if not buy else "Short"            # the side a closing fill takes off
+        went = "Long" if buy else "Short"
+        if closed <= 1e-12:
+            direction = "Open " + went
+        elif closed >= qty - 1e-12:
+            direction = "Close " + held
+        else:
+            direction = f"{held} > {went}"
+        pnl = None
+        if closed > 1e-12 and avg is not None and pos != 0:
+            pnl = (px - avg) * closed * (1.0 if pos > 0 else -1.0)
+        opened = qty - closed
+        newpos = pos + f * qty
+        if abs(newpos) < 1e-9:
+            newpos, avg = 0.0, None
+        elif opened > 1e-12 and (pos == 0 or (pos > 0) == buy):   # opening or adding to the position
+            if pos == 0:
+                avg = px
+            elif avg is not None:
+                avg = (avg * abs(pos) + px * opened) / (abs(pos) + opened)
+        elif opened > 1e-12:
+            avg = px                                      # flipped: the new side starts at this price
+        st["pos"], st["avg"] = newpos, avg
+        out.append({
+            "tid": str(e["execId"]), "oid": str(e["orderId"]), "cloid": e.get("orderLinkId") or None, "coin": _bybit_coin(sym),
+            "side": "B" if buy else "A", "dir": direction, "sz": str(qty), "px": str(px), "time": int(e["execTime"]),
+            "fee": float(e.get("execFee") or 0), "closedPnl": None if pnl is None else repr(pnl),
+            "startPosition": repr(round(pos, 9) + 0.0), "crossed": not e.get("isMaker"),
+        })
+    return out
+
+
+async def _bybit_executions(connector, start_ms: Optional[int]) -> list:
+    """Every execution since `start_ms` (default: Bybit's own last 7 days), 7-day windows, cursor-paged."""
+    import hummingbot.connector.derivative.bybit_perpetual.bybit_perpetual_constants as bybit_constants
+
+    now = int(time.time() * 1000)
+    t = int(start_ms) if start_ms else now - _BYBIT_WINDOW_MS
+    out: list = []
+    for _ in range(_BYBIT_MAX_WINDOWS):
+        if t >= now:
+            break
+        end = min(t + _BYBIT_WINDOW_MS, now)
+        cursor = None
+        while True:
+            params = {"category": "linear", "startTime": t, "endTime": end, "limit": 100}
+            if cursor:
+                params["cursor"] = cursor
+            resp = await connector._api_get(
+                path_url=bybit_constants.USER_TRADE_RECORDS_PATH_URL, params=params, is_auth_required=True,
+                limit_id=bybit_constants.GET_LIMIT_ID, trading_pair="BTC-USDT",
+            )
+            if not isinstance(resp, dict) or resp.get("retCode") not in (0, None):
+                raise RuntimeError(f"bybit execution list: {str(resp)[:200]}")
+            result = resp.get("result") or {}
+            rows = result.get("list") or []
+            out += rows
+            cursor = result.get("nextPageCursor")
+            if not cursor or not rows:
+                break
+        t = end + 1
+    return out
+
+
 class AccountFillsRequest(BaseModel):
     """Every venue fill on an account, regardless of who placed the order."""
 
     account_name: str
     connector_name: str
     start_time_ms: Optional[int] = None
+    # Bybit only. Off by default: the engine's external-exit reconciler calls this route for every venue a live
+    # setup uses and writes Notion rows from the answer, and it only understands Hyperliquid's venue-verified
+    # fields, so Bybit stays a 501 for it. History asks for the derived shape (see bybit_fills_as_venue_shape).
+    normalized: bool = False
 
 
 @router.post("/accounts/fills")
@@ -612,6 +718,19 @@ async def get_account_fills(
         raise HTTPException(status_code=503, detail=f"Connector not available: {e}")
 
     name = (request.connector_name or "").lower()
+    if "bybit" in name and request.normalized:
+        try:
+            fills = bybit_fills_as_venue_shape(await _bybit_executions(connector, request.start_time_ms))
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"venue fill feed failed: {e}")
+        fills.sort(key=lambda f: f["time"], reverse=True)
+        return {
+            "fills": fills,
+            "count": len(fills),
+            "source": "exchange_raw_derived",
+            "account_name": request.account_name,
+            "connector_name": request.connector_name,
+        }
     if "hyperliquid" not in name:
         raise HTTPException(
             status_code=501,
