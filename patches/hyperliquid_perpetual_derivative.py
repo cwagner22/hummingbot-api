@@ -769,7 +769,16 @@ class HyperliquidPerpetualDerivative(PerpetualDerivativePyBase):
             **kwargs))
         return hex_order_id
 
-    async def _place_order(
+    async def _place_order(self, order_id: str, *args, **kwargs):
+        # PIVOT PATCH: the base class reports any placement failure only as "Failed to submit ... Check API
+        # key and network connection", dropping the venue's reason. Log the reason, then re-raise unchanged.
+        try:
+            return await self._place_order_on_venue(order_id, *args, **kwargs)
+        except Exception as e:
+            self.logger().error(f"Hyperliquid rejected order {order_id}: {e!r}")
+            raise
+
+    async def _place_order_on_venue(
             self,
             order_id: str,
             trading_pair: str,
