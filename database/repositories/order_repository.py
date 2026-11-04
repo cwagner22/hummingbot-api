@@ -2,7 +2,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Dict, List, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import Order
@@ -40,37 +40,57 @@ class OrderRepository:
     async def update_order_fill(self, client_order_id: str, filled_amount: Decimal,
                               average_fill_price: Decimal, fee_paid: Decimal = None,
                               fee_currency: str = None, exchange_order_id: str = None) -> Optional[Order]:
-        """Update order with fill information."""
-        result = await self.session.execute(
-            select(Order).where(Order.client_order_id == client_order_id)
+        """Add one fill to an order, atomically.
+
+        One order can fill in several pieces in the same millisecond (Hyperliquid
+        matches it against several resting orders). The recorder handles every
+        fill in its own task and session, so a read-modify-write here (read
+        filled_amount, add, write back) lets concurrent fills all start from the
+        same value and the last commit wins: the row ended up holding ONE piece
+        (0.1888 of 0.451, or 3.0736 of 23.6406) and the order never reached
+        FILLED. Do the arithmetic in the UPDATE itself: Postgres locks the row
+        for the statement, so concurrent fills queue and each adds to the
+        committed total.
+
+        Status never goes back from FILLED (a completion event can land before
+        the last fill); the average price is the size-weighted one.
+        """
+        total = Order.filled_amount + filled_amount
+        values = {
+            "filled_amount": total,
+            "average_fill_price": case(
+                (total > 0, (func.coalesce(Order.average_fill_price, average_fill_price)
+                             * Order.filled_amount + average_fill_price * filled_amount) / total),
+                else_=average_fill_price,
+            ),
+            "status": case(
+                (Order.status == "FILLED", "FILLED"),
+                (total >= Order.amount, "FILLED"),
+                (total > 0, "PARTIALLY_FILLED"),
+                else_=Order.status,
+            ),
+        }
+        if fee_paid is not None:
+            values["fee_paid"] = func.coalesce(Order.fee_paid, 0) + fee_paid
+        if fee_currency:
+            values["fee_currency"] = fee_currency
+        if exchange_order_id:
+            values["exchange_order_id"] = exchange_order_id
+
+        await self.session.execute(
+            update(Order)
+            .where(Order.client_order_id == client_order_id)
+            .values(**values)
+            .execution_options(synchronize_session=False)
         )
-        order = result.scalar_one_or_none()
-        if order:
-            # Add to existing filled amount instead of replacing
-            previous_filled = Decimal(str(order.filled_amount or 0))
-            order.filled_amount = float(previous_filled + filled_amount)
-            
-            # Update average price (simplified - use latest fill price)
-            order.average_fill_price = float(average_fill_price)
-            
-            # Add to existing fees
-            if fee_paid is not None:
-                previous_fee = Decimal(str(order.fee_paid or 0))
-                order.fee_paid = float(previous_fee + fee_paid)
-            if fee_currency:
-                order.fee_currency = fee_currency
-            if exchange_order_id:
-                order.exchange_order_id = exchange_order_id
-            
-            # Update status based on total filled amount
-            total_filled = Decimal(str(order.filled_amount))
-            if total_filled >= Decimal(str(order.amount)):
-                order.status = "FILLED"
-            elif total_filled > 0:
-                order.status = "PARTIALLY_FILLED"
-            
-            await self.session.flush()
-        return order
+        # Re-read the row (we hold its lock until commit, so this is the
+        # post-update state) and bypass the session's identity map.
+        result = await self.session.execute(
+            select(Order)
+            .where(Order.client_order_id == client_order_id)
+            .execution_options(populate_existing=True)
+        )
+        return result.scalar_one_or_none()
 
     async def get_orders(self, account_name: Optional[str] = None, 
                         connector_name: Optional[str] = None,
