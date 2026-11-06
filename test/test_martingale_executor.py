@@ -455,3 +455,67 @@ def test_spot_tp_below_min_order_size_places_nothing():
     finally:
         _clear_props(ex)
     assert placed == []
+
+
+# ── spot: a fully filled standing TP ends the cycle even when the market bounces back ──
+
+def _tp_exec(connector="bybit", open_filled="7320.6", close_filled="7320.6", with_close_order=True, pnl="-0.001"):
+    ex = _make_executor(TradeType.SELL)
+    ex.config.connector_name = connector
+    ex._status = RunnableStatus.RUNNING
+    ex.close_type = None
+    ex.close_timestamp = None
+    ex._close_orders = [_FakeTracked("tp1", is_open=False)] if with_close_order else []
+    ex._strategy = SimpleNamespace(current_timestamp=123.0)
+    ex.is_perpetual_connector = lambda name: "perpetual" in name
+    type(ex).open_filled_amount = property(lambda s: Decimal(open_filled))
+    type(ex).close_filled_amount = property(lambda s: Decimal(close_filled))
+    type(ex).net_pnl_pct = property(lambda s: Decimal(pnl))      # price bounced back: the stock trigger is false
+    calls = {"cancel": 0, "market": 0}
+    ex.cancel_open_orders = lambda: calls.__setitem__("cancel", calls["cancel"] + 1)
+    ex.place_close_order_and_cancel_open_orders = lambda *a, **k: calls.__setitem__("market", calls["market"] + 1)
+    return ex, calls
+
+
+def _drop(ex):
+    for a in ("open_filled_amount", "close_filled_amount", "net_pnl_pct"):
+        if a in type(ex).__dict__:
+            delattr(type(ex), a)
+
+
+def test_spot_tp_fully_filled_ends_the_cycle_without_a_market_close():
+    ex, calls = _tp_exec()
+    try:
+        ex.control_take_profit()
+    finally:
+        _drop(ex)
+    assert ex.close_type == CloseType.TAKE_PROFIT
+    assert ex._status == RunnableStatus.SHUTTING_DOWN
+    assert calls == {"cancel": 1, "market": 0}              # leftover safety orders cancelled, nothing sent at market
+
+
+def test_spot_tp_partially_filled_keeps_running():
+    ex, calls = _tp_exec(close_filled="3000")
+    try:
+        ex.control_take_profit()
+    finally:
+        _drop(ex)
+    assert ex._status == RunnableStatus.RUNNING and ex.close_type is None and calls["cancel"] == 0
+
+
+def test_spot_nothing_opened_yet_keeps_running():
+    ex, calls = _tp_exec(open_filled="0", close_filled="0", with_close_order=False)
+    try:
+        ex.control_take_profit()
+    finally:
+        _drop(ex)
+    assert ex._status == RunnableStatus.RUNNING and calls["cancel"] == 0
+
+
+def test_perp_behaviour_is_unchanged_by_the_spot_rule():
+    ex, calls = _tp_exec(connector="hyperliquid_perpetual")        # same fills, perpetual connector
+    try:
+        ex.control_take_profit()
+    finally:
+        _drop(ex)
+    assert ex._status == RunnableStatus.RUNNING and ex.close_type is None and calls["cancel"] == 0

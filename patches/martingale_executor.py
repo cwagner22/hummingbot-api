@@ -326,6 +326,14 @@ class MartingaleDCAExecutor(DCAExecutor):
 
     # ── take profit: rely on the standing order, don't market-close ────────────
 
+    def _spot_standing_tp_filled(self) -> bool:
+        """True on a spot connector once the standing take-profit has closed everything that was opened."""
+        if self.is_perpetual_connector(self.config.connector_name):
+            return False
+        if not self._close_orders or self.open_filled_amount <= Decimal("0"):
+            return False
+        return math.isclose(self.open_filled_amount, self.close_filled_amount, rel_tol=1e-9)
+
     def control_take_profit(self):
         """When pnl crosses TP, the standing limit is already on the book.
 
@@ -334,6 +342,16 @@ class MartingaleDCAExecutor(DCAExecutor):
         standing TP order exists (e.g. amount was below min_order_size).
         """
         if not self.config.take_profit:
+            return
+        if self._spot_standing_tp_filled():
+            # Spot: the stock trigger below needs the MARKET price to run past the take-profit level by the
+            # round-trip fees (0.2% on Bybit spot). A standing TP that fills exactly at its level and is followed
+            # by a bounce never gets there, and the executor would sit RUNNING with a flat position and a
+            # leftover safety-order ladder. The TP having filled in full IS the take-profit.
+            self.close_type = CloseType.TAKE_PROFIT
+            self.cancel_open_orders()
+            self._status = RunnableStatus.SHUTTING_DOWN
+            self.close_timestamp = self._strategy.current_timestamp
             return
         if self.net_pnl_pct > self.config.take_profit:
             self.close_type = CloseType.TAKE_PROFIT
