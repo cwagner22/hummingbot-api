@@ -406,3 +406,52 @@ def test_verify_retries_are_bounded(monkeypatch):
         h.tick()
         h.ex._close_orders = []      # venue never accepts it
     assert len(h.placed) == 3        # MAX retries, then stops hammering
+
+
+# ── spot connectors: no account_positions, the tracked fills are the only size source ──
+
+def _spot_executor(side, tracked, avg=Decimal("0.0395")):
+    ex = _make_executor(side, avg_entry=avg)
+    ex.config.connector_name = "bybit"
+    ex.config.trading_pair = "ZIG-USDT"
+    type(ex).current_position_average_price = property(lambda s: s._avg_entry)
+    type(ex).open_filled_amount = property(lambda s: tracked)
+    type(ex).close_filled_amount = property(lambda s: Decimal("0"))
+    ex._strategy = SimpleNamespace(cancel=lambda **k: None)
+    ex._close_orders = []
+    ex._open_orders = [_FakeEntry(tracked, filled=True)]
+    # a spot connector object has trading_rules but NO account_positions attribute
+    ex.connectors = {"bybit": SimpleNamespace(trading_rules={"ZIG-USDT": SimpleNamespace(min_order_size=Decimal("0.01"))})}
+    return ex
+
+
+def _clear_props(ex):
+    for a in ("current_position_average_price", "open_filled_amount", "close_filled_amount"):
+        if a in type(ex).__dict__:
+            delattr(type(ex), a)
+
+
+def test_spot_reverse_tp_is_a_buy_below_entry_sized_from_tracked_fills():
+    ex = _spot_executor(TradeType.SELL, Decimal("19445.35"))
+    placed = []
+    ex.place_order = lambda **k: placed.append(k) or "tp"
+    try:
+        ex._refresh_standing_tp_order()           # must not raise AttributeError on connector.account_positions
+    finally:
+        _clear_props(ex)
+    assert len(placed) == 1
+    assert placed[0]["side"] == TradeType.BUY
+    assert placed[0]["order_type"] == OrderType.LIMIT
+    assert placed[0]["amount"] == Decimal("19445.35")
+    assert placed[0]["price"] == pytest.approx(Decimal("0.0395") * Decimal("0.975"))
+
+
+def test_spot_tp_below_min_order_size_places_nothing():
+    ex = _spot_executor(TradeType.SELL, Decimal("0.005"))
+    placed = []
+    ex.place_order = lambda **k: placed.append(k) or "tp"
+    try:
+        ex._refresh_standing_tp_order()
+    finally:
+        _clear_props(ex)
+    assert placed == []

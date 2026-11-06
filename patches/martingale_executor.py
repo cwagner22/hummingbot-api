@@ -103,7 +103,8 @@ class MartingaleDCAExecutor(DCAExecutor):
                 self.close_execution_by(CloseType.INSUFFICIENT_BALANCE)
                 self.logger().error(f"Not enough budget to create base DCA order. effective={effective:.2f} required={required:.2f}")
             return
-        # Spot: fall back to stock behaviour (check every level)
+        # Spot: stock behaviour (every level checked against the wallet: a SELL ladder needs the whole base
+        # amount in the wallet, a BUY ladder the whole quote amount)
         await super().validate_sufficient_balance()
 
     # ── base order is MARKET, safety orders are LIMIT ──────────────────────────
@@ -283,7 +284,10 @@ class MartingaleDCAExecutor(DCAExecutor):
         # guarding against, take whichever source reports the LARGER size —
         # each one under-reports only in the scenario the other one covers.
         connector = self.connectors[self.config.connector_name]
-        pos = connector.account_positions.get(self.config.trading_pair)
+        # A spot connector has no positions at all (no `account_positions`): its balance is not a position
+        # either (it holds inventory the bot never opened), so the tracked fills are the only size source.
+        positions = getattr(connector, "account_positions", None)
+        pos = positions.get(self.config.trading_pair) if positions is not None else None
         exchange_amount = abs(pos.amount) if pos is not None else Decimal("0")
         # The exchange size can also be stale-LARGE: right after a cycle's TP
         # fills and the next cycle deploys, account_positions can still hold the
