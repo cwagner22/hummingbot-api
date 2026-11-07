@@ -22,6 +22,8 @@ import pytest
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType
+from hummingbot.strategy_v2.executors.dca_executor.dca_executor import DCAExecutor
+from hummingbot.strategy_v2.executors.dca_executor.data_types import DCAMode
 from hummingbot.strategy_v2.executors.dca_executor.martingale_executor import MartingaleDCAExecutor
 
 
@@ -519,3 +521,133 @@ def test_perp_behaviour_is_unchanged_by_the_spot_rule():
     finally:
         _drop(ex)
     assert ex._status == RunnableStatus.RUNNING and ex.close_type is None and calls["cancel"] == 0
+
+
+# ── virtual base order: booked, never sent; coins stay in the wallet ───────────
+
+class _Fill:
+    def __init__(self, amount, price):
+        self.executed_amount_base = Decimal(str(amount))
+        self.average_executed_price = Decimal(str(price))
+        self.is_done = True
+
+
+# Older tests above assign and then `del` current_position_average_price on MartingaleDCAExecutor itself, which was
+# fine while it was only inherited; the virtual-base property now lives on the class, so capture it before they run.
+_VB_AVG = MartingaleDCAExecutor.__dict__["current_position_average_price"]
+
+
+class _VB(MartingaleDCAExecutor):
+    """Subclass so the property overrides never leak into other tests. The stock fill sums are pinned here because
+    older tests above patch properties on MartingaleDCAExecutor itself."""
+    open_filled_amount = DCAExecutor.open_filled_amount
+    close_filled_amount = DCAExecutor.close_filled_amount
+    current_position_average_price = _VB_AVG
+
+
+def _vb(fills=(), px="0.0399", tp="0.025", tag="virtual_base", side=TradeType.SELL):
+    ex = _VB.__new__(_VB)
+    # base: 100 coins booked at 0.04 (= $4); two safety orders at 0.0408 and 0.0416
+    ex.config = SimpleNamespace(
+        side=side, take_profit=Decimal(tp), level_id=tag, connector_name="bybit", trading_pair="ZIG-USDT",
+        prices=[Decimal("0.04"), Decimal("0.0408"), Decimal("0.0416")],
+        amounts_quote=[Decimal("4.0"), Decimal("2.04"), Decimal("3.12")], activation_bounds=None, time_limit=None,
+        mode=DCAMode.MAKER)
+    ex.n_levels = 3
+    ex._open_orders = [_Fill(a, p) for a, p in fills]
+    ex._close_orders = []
+    ex._status = RunnableStatus.RUNNING
+    ex.get_price = lambda *a, **k: Decimal(px)
+    return ex
+
+
+def test_vb_average_blends_the_booked_base_with_real_fills():
+    ex = _vb(fills=[(50, "0.0408")])
+    assert ex.open_filled_amount == Decimal("50")                       # real coins only
+    assert ex.current_position_average_price == pytest.approx((Decimal("4.0") + Decimal("2.04")) / Decimal("150"))
+    assert ex.open_filled_amount_quote == pytest.approx(Decimal("6.04"))   # booked base + real notional
+
+
+def test_vb_off_when_tag_missing_or_side_is_buy():
+    for ex in (_vb(fills=[(50, "0.0408")], tag=None), _vb(fills=[(50, "0.0408")], side=TradeType.BUY)):
+        assert ex._virtual_base is False
+        assert ex.current_position_average_price == Decimal("0.0408")      # stock behaviour
+
+
+def test_vb_no_real_fill_means_no_average_and_tp_only_at_the_booked_tp_price():
+    ex = _vb(px="0.0395")
+    assert ex.current_position_average_price == Decimal("0")
+    assert ex._virtual_base_tp_reached() is False                          # 0.0395 > 0.04 x 0.975 = 0.039
+    ex = _vb(px="0.0390")
+    assert ex._virtual_base_tp_reached() is True
+    ex = _vb(fills=[(50, "0.0408")], px="0.0300")
+    assert ex._virtual_base_tp_reached() is False                          # a real fill exists: the standing TP rules
+
+
+def test_vb_paper_tp_closes_the_cycle_at_the_tp_level_not_the_market_price():
+    ex = _vb(px="0.0385")                                                   # market ran past the TP price
+    ex.close_type = None
+    ex.close_timestamp = None
+    cancelled = []
+    ex.cancel_open_orders = lambda: cancelled.append(True)
+    ex._strategy = SimpleNamespace(current_timestamp=5.0)
+    ex.control_take_profit()
+    assert ex.close_type == CloseType.TAKE_PROFIT and ex._status == RunnableStatus.SHUTTING_DOWN
+    assert cancelled == [True]
+    assert ex.close_price == Decimal("0.039")                              # frozen at 0.04 x 0.975
+    ex.get_price = lambda *a, **k: Decimal("0.05")                         # the market moves on afterwards
+    assert ex.trade_pnl_quote == pytest.approx(Decimal("0.1"))             # (0.04 - 0.039) x 100 coins: 2.5% of $4
+
+
+def test_vb_pnl_is_real_leg_plus_booked_base():
+    ex = _vb(fills=[(50, "0.0408")], px="0.0393")
+    want = (Decimal("0.04") - Decimal("0.0393")) * 100 + (Decimal("0.0408") - Decimal("0.0393")) * 50
+    assert ex.trade_pnl_quote == pytest.approx(want)
+    type(ex).net_pnl_quote = property(lambda s: s.trade_pnl_quote)
+    try:
+        assert ex.get_net_pnl_pct() == pytest.approx(want / Decimal("6.04"))
+    finally:
+        del type(ex).net_pnl_quote
+
+
+def test_vb_levels_start_at_the_first_safety_order_and_never_place_level_zero():
+    ex = _vb()
+    placed = []
+    ex.create_dca_order = lambda level: placed.append(level)
+    ex.control_open_order_process()
+    assert placed == [1]                                                    # not 0
+    ex._open_orders = [_Fill(0, "0.0408")]
+    placed.clear()
+    ex.control_open_order_process()
+    assert placed == [2]
+    ex._open_orders = [_Fill(0, "0.0408"), _Fill(0, "0.0416")]
+    placed.clear()
+    ex.control_open_order_process()
+    assert placed == []                                                     # ladder complete
+
+
+def test_vb_all_orders_executed_counts_one_level_less():
+    ex = _vb(fills=[(50, "0.0408"), (75, "0.0416")])
+    assert ex.all_open_orders_executed is True
+    assert _vb(fills=[(50, "0.0408")]).all_open_orders_executed is False
+
+
+def test_vb_standing_tp_buys_back_only_the_real_coins_at_the_blended_price():
+    ex = _vb(fills=[(50, "0.0408")])
+    ex.connectors = {"bybit": SimpleNamespace(trading_rules={"ZIG-USDT": SimpleNamespace(min_order_size=Decimal("0.01"))})}
+    ex._strategy = SimpleNamespace(cancel=lambda **k: None)
+    ex._open_orders = [_FakeEntry(Decimal("50"), filled=True)] 
+    ex._open_orders[0].average_executed_price = Decimal("0.0408")
+    placed = []
+    ex.place_order = lambda **k: placed.append(k) or "tp"
+    ex._refresh_standing_tp_order()
+    assert len(placed) == 1 and placed[0]["side"] == TradeType.BUY
+    assert placed[0]["amount"] == Decimal("50")                             # never the booked base's 100 coins
+    blended = (Decimal("4.0") + Decimal("2.04")) / Decimal("150")
+    assert placed[0]["price"] == pytest.approx(blended * Decimal("0.975"))
+
+
+def test_vb_stock_behaviour_untouched_without_the_tag():
+    ex = _vb(fills=[(50, "0.0408")], tag=None)
+    assert ex.open_filled_amount_quote == pytest.approx(Decimal("50") * Decimal("0.0408"))
+    assert ex._virtual_base_tp_reached() is False

@@ -107,6 +107,106 @@ class MartingaleDCAExecutor(DCAExecutor):
         # amount in the wallet, a BUY ladder the whole quote amount)
         await super().validate_sufficient_balance()
 
+    # ── virtual base order (opt-in) ────────────────────────────────────────────
+    #
+    # config.level_id == "virtual_base" on a SELL ladder: level 0 (the base order) is never sent to the exchange. It is
+    # booked as if it had been sold at prices[0] for amounts_quote[0], and the coins simply stay in the wallet. Selling
+    # the base and buying it back is, for exposure, the same as holding it; skipping both only saves the round-trip fee,
+    # and lets the booked base size grow (reinvest) without owning more coins.
+    #
+    #   - the average entry (and so the take-profit price) blends the booked base with the real safety-order fills;
+    #   - only the REAL coins are ever bought back: the standing TP, the shutdown check and the exchange sizes all use
+    #     open_filled_amount, which stays real;
+    #   - P&L = real safety-order P&L + the base's booked P&L (prices[0] - close price) x base coins;
+    #   - with no safety order filled there is nothing real to buy back: the cycle closes as TAKE_PROFIT as soon as the
+    #     market is at the TP price of the booked base, and its P&L is the booked base's alone.
+    VIRTUAL_BASE_TAG = "virtual_base"
+
+    @property
+    def _virtual_base(self) -> bool:
+        return (getattr(self.config, "level_id", None) == self.VIRTUAL_BASE_TAG
+                and self.config.side == TradeType.SELL and len(self.config.prices) > 1)
+
+    @property
+    def _vb_price(self) -> Decimal:
+        return self.config.prices[0]
+
+    @property
+    def _vb_amount(self) -> Decimal:
+        return self.config.amounts_quote[0] / self.config.prices[0]
+
+    @property
+    def _vb_tp_price(self) -> Decimal:
+        return self._vb_price * (Decimal("1") - self.config.take_profit)
+
+    # A booked-only cycle has no close order to take a close price from; without a frozen one its P&L would keep
+    # moving with the market after the executor ended. It closes at its take-profit level, like a resting TP would.
+    _vb_close_price: Optional[Decimal] = None
+
+    @property
+    def close_price(self):
+        if self._virtual_base and self._vb_close_price is not None:
+            return self._vb_close_price
+        return super().close_price
+
+    def _real_open_cost(self) -> Decimal:
+        return sum([o.average_executed_price * o.executed_amount_base for o in self._open_orders], Decimal("0"))
+
+    @property
+    def current_position_average_price(self) -> Decimal:
+        if not self._virtual_base:
+            return super().current_position_average_price
+        real = self.open_filled_amount
+        if real <= Decimal("0"):
+            return Decimal("0")
+        return (self._vb_price * self._vb_amount + self._real_open_cost()) / (self._vb_amount + real)
+
+    @property
+    def open_filled_amount_quote(self) -> Decimal:
+        if not self._virtual_base:
+            return super().open_filled_amount_quote
+        # the whole booked position, base included: what the dashboard and the watcher log call "filled"
+        return self._vb_price * self._vb_amount + self._real_open_cost()
+
+    @property
+    def trade_pnl_quote(self) -> Decimal:
+        if not self._virtual_base:
+            return super().trade_pnl_quote
+        close = self.close_price
+        pnl = (self._vb_price - close) * self._vb_amount
+        real = self.open_filled_amount
+        if real > Decimal("0"):
+            pnl += (self._real_open_cost() / real - close) * real
+        return pnl
+
+    def get_net_pnl_pct(self) -> Decimal:
+        if not self._virtual_base:
+            return super().get_net_pnl_pct()
+        cost = self.open_filled_amount_quote
+        return self.net_pnl_quote / cost if cost > Decimal("0") else Decimal("0")
+
+    def control_open_order_process(self):
+        if not self._virtual_base:
+            return super().control_open_order_process()
+        next_level = len(self._open_orders) + 1          # level 0 is booked, never placed
+        if next_level < self.n_levels:
+            close_price = self.get_price(connector_name=self.config.connector_name,
+                                         trading_pair=self.config.trading_pair)
+            if self._is_within_activation_bounds(self.config.prices[next_level], close_price) and not self.is_expired:
+                self.create_dca_order(level=next_level)
+
+    @property
+    def all_open_orders_executed(self) -> bool:
+        if not self._virtual_base:
+            return super().all_open_orders_executed
+        return all([order.is_done for order in self._open_orders]) and len(self._open_orders) == self.n_levels - 1
+
+    def _virtual_base_tp_reached(self) -> bool:
+        """No real fill yet and the market is at the booked base's take-profit price."""
+        if not self._virtual_base or self.open_filled_amount > Decimal("0"):
+            return False
+        return self.current_market_price <= self._vb_tp_price
+
     # ── base order is MARKET, safety orders are LIMIT ──────────────────────────
 
     def create_dca_order(self, level: int):
@@ -342,6 +442,13 @@ class MartingaleDCAExecutor(DCAExecutor):
         standing TP order exists (e.g. amount was below min_order_size).
         """
         if not self.config.take_profit:
+            return
+        if self._virtual_base_tp_reached():
+            self._vb_close_price = self._vb_tp_price
+            self.close_type = CloseType.TAKE_PROFIT
+            self.cancel_open_orders()
+            self._status = RunnableStatus.SHUTTING_DOWN
+            self.close_timestamp = self._strategy.current_timestamp
             return
         if self._spot_standing_tp_filled():
             # Spot: the stock trigger below needs the MARKET price to run past the take-profit level by the
