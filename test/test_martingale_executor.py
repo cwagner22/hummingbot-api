@@ -651,3 +651,36 @@ def test_vb_stock_behaviour_untouched_without_the_tag():
     ex = _vb(fills=[(50, "0.0408")], tag=None)
     assert ex.open_filled_amount_quote == pytest.approx(Decimal("50") * Decimal("0.0408"))
     assert ex._virtual_base_tp_reached() is False
+
+
+def _budget_run(ex, wallet_coins):
+    """Run validate_sufficient_balance with a wallet holding `wallet_coins`: the adjuster zeroes any candidate the
+    remaining coins cannot cover, like the real budget checker."""
+    seen, closed = [], []
+    def adjust(connector, cands):
+        left, out = Decimal(str(wallet_coins)), []
+        for c in cands:
+            seen.append(c.amount)
+            ok = c.amount <= left
+            left -= c.amount if ok else 0
+            out.append(SimpleNamespace(amount=c.amount if ok else Decimal("0")))
+        return out
+    ex.adjust_order_candidates = adjust
+    ex.is_perpetual_connector = lambda name: False
+    pass  # open_order_type is a property: MAKER mode -> LIMIT
+    ex.close_execution_by = lambda ct: closed.append(ct)
+    asyncio.run(ex.validate_sufficient_balance())
+    return seen, closed
+
+
+def test_vb_budget_check_skips_the_booked_base():
+    ex = _vb()
+    seen, closed = _budget_run(ex, wallet_coins=125)          # 50 + 75 coins for the two safety orders, none for the base
+    assert len(seen) == 2 and abs(seen[0] - 50) < 1e-9 and abs(seen[1] - 75) < 1e-9
+    assert closed == []
+
+
+def test_vb_budget_check_still_refuses_when_safety_orders_are_not_covered():
+    ex = _vb()
+    _, closed = _budget_run(ex, wallet_coins=100)
+    assert closed == [CloseType.INSUFFICIENT_BALANCE]

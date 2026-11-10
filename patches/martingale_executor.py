@@ -103,9 +103,21 @@ class MartingaleDCAExecutor(DCAExecutor):
                 self.close_execution_by(CloseType.INSUFFICIENT_BALANCE)
                 self.logger().error(f"Not enough budget to create base DCA order. effective={effective:.2f} required={required:.2f}")
             return
-        # Spot: stock behaviour (every level checked against the wallet: a SELL ladder needs the whole base
-        # amount in the wallet, a BUY ladder the whole quote amount)
-        await super().validate_sufficient_balance()
+        # Spot: every level that is really sent is checked against the wallet (a SELL ladder needs its coins, a BUY
+        # ladder its quote). A virtual base is never sent, so it is not checked: its coins are not in the wallet (with
+        # the watcher's base_usdt they were sold and are held as USDT), and demanding them refused every deploy.
+        if not self._virtual_base:
+            await super().validate_sufficient_balance()
+            return
+        order_candidates = []
+        for amount_quote, price in list(zip(self.config.amounts_quote, self.config.prices))[1:]:
+            order_candidates.append(OrderCandidate(
+                trading_pair=self.config.trading_pair, is_maker=is_maker, order_type=self.open_order_type,
+                order_side=self.config.side, amount=amount_quote / price, price=price))
+        adjusted = self.adjust_order_candidates(self.config.connector_name, order_candidates)
+        if any(c.amount == Decimal("0") for c in adjusted):
+            self.close_execution_by(CloseType.INSUFFICIENT_BALANCE)
+            self.logger().error("Not enough budget to create DCA (safety orders, virtual base excluded).")
 
     # ── virtual base order (opt-in) ────────────────────────────────────────────
     #
