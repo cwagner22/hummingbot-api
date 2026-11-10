@@ -151,6 +151,10 @@ class MartingaleDCAExecutor(DCAExecutor):
     _vb_tp_target: Optional[Decimal] = None     # coins the take-profit buys in total (base_usdt)
     _vb_tp_unplaceable: bool = False            # base_usdt TP under the exchange minimum: fall back to a booked close
     _vb_tp_started: bool = False
+    # fills of take-profit orders that were re-priced (cancelled) part-filled: the stock code forgets an order once it
+    # leaves _close_orders, so its coins and the USDT it spent are kept here and the next take-profit is sized around them
+    _vb_prior_coins: Decimal = Decimal("0")
+    _vb_prior_quote: Decimal = Decimal("0")
 
     def _real_net_quote(self) -> Decimal:
         """USDT the safety-order sells really brought in, after their fees."""
@@ -160,7 +164,8 @@ class MartingaleDCAExecutor(DCAExecutor):
     def _vb_usdt_target(self, tp_price: Decimal) -> Decimal:
         """Coins the take-profit buys: all the USDT of the booked base and of the real sells, minus the base at the
         take-profit price (which stays as USDT for the next cycle)."""
-        return (self._vb_price * self._vb_amount + self._real_net_quote()) / tp_price - self._vb_amount
+        return ((self._vb_price * self._vb_amount + self._real_net_quote() - self._vb_prior_quote) / tp_price
+                - self._vb_amount)
 
     def _vb_usdt_done(self) -> bool:
         tgt = self._vb_tp_target
@@ -488,6 +493,11 @@ class MartingaleDCAExecutor(DCAExecutor):
         for tracked in list(self._close_orders):
             self._strategy.cancel(connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
                                   order_id=tracked.order_id)
+            done = tracked.executed_amount_base or Decimal("0")
+            if done > Decimal("0"):
+                self._vb_prior_coins += done
+                self._vb_prior_quote += done * tracked.average_executed_price
+                self.logger().info(f"base_usdt: re-priced take-profit had bought {done} coins; kept in the count")
             self._close_orders.remove(tracked)
         target = self._vb_usdt_target(tp_price)
         amount = target - self.close_filled_amount

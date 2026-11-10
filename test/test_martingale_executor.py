@@ -762,3 +762,20 @@ def test_usdt_shutdown_terminates_on_the_filled_tp_not_on_open_equals_close():
     ex._close_orders = [_CloseFill(placed[0]["amount"], placed[0]["price"])]
     asyncio.run(ex.control_shutdown_process())
     assert closed == [CloseType.TAKE_PROFIT]
+
+
+def test_usdt_partial_tp_then_safety_fill_keeps_the_partial_and_the_base_usdt():
+    ex, placed = _usdt()
+    ex._refresh_standing_tp_order()
+    tp1, amt1 = placed[0]["price"], placed[0]["amount"]
+    part = amt1 / 2
+    ex._close_orders = [_CloseFill(part, tp1, oid="tp1")]                     # half the TP filled
+    ex._open_orders = [_FakeEntry(Decimal("50"), filled=True)]                # then a safety order sold 50
+    ex._open_orders[0].average_executed_price = Decimal("0.0408")
+    ex._open_orders[0].cum_fees_quote = Decimal("0")
+    ex._refresh_standing_tp_order()
+    tp2, amt2 = placed[-1]["price"], placed[-1]["amount"]
+    usdt_left = Decimal("4.0") + Decimal("2.04") - part * tp1 - amt2 * tp2
+    assert usdt_left == pytest.approx(Decimal("100") * tp2)                  # still exactly the base
+    ex._close_orders = [_CloseFill(amt2, tp2, oid="tp2")]
+    assert ex._spot_standing_tp_filled() is True
