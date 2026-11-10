@@ -779,3 +779,14 @@ def test_usdt_partial_tp_then_safety_fill_keeps_the_partial_and_the_base_usdt():
     assert usdt_left == pytest.approx(Decimal("100") * tp2)                  # still exactly the base
     ex._close_orders = [_CloseFill(amt2, tp2, oid="tp2")]
     assert ex._spot_standing_tp_filled() is True
+
+
+def test_usdt_market_price_past_tp_does_not_end_the_cycle_or_cancel_safety_orders():
+    ex, placed = _usdt(fills=[(50, "0.0408")], px="0.0370")   # price read far below the take-profit
+    ex._refresh_standing_tp_order()
+    ex.config.take_profit = Decimal("0.025")
+    cancelled = []
+    ex.cancel_open_orders = lambda: cancelled.append(1)
+    ex._status = RunnableStatus.RUNNING
+    ex.control_take_profit()
+    assert cancelled == [] and ex._status == RunnableStatus.RUNNING

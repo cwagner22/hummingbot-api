@@ -558,6 +558,10 @@ class MartingaleDCAExecutor(DCAExecutor):
             self._status = RunnableStatus.SHUTTING_DOWN
             self.close_timestamp = self._strategy.current_timestamp
             return
+        if self._vb_usdt and not self._vb_tp_unplaceable:
+            # only the resting take-profit filling ends a base_usdt cycle. The market-price trigger below would end it
+            # on a price read (stale or a wick) and cancel the safety orders while the take-profit is still unfilled.
+            return
         if self.net_pnl_pct > self.config.take_profit:
             self.close_type = CloseType.TAKE_PROFIT
             # A standing TP exists if we have ANY tracked close order — whether it
