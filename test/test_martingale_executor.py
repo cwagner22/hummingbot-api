@@ -684,3 +684,81 @@ def test_vb_budget_check_still_refuses_when_safety_orders_are_not_covered():
     ex = _vb()
     _, closed = _budget_run(ex, wallet_coins=100)
     assert closed == [CloseType.INSUFFICIENT_BALANCE]
+
+
+# ── base_usdt: the take-profit limit buys the whole profit ─────────────────────
+
+class _CloseFill:
+    def __init__(self, amount, price, oid="tp"):
+        self.order_id = oid
+        self.executed_amount_base = Decimal(str(amount))
+        self.average_executed_price = Decimal(str(price))
+        self.order = None
+        self.is_done = True
+        self.cum_fees_quote = Decimal("0")
+
+
+def _usdt(fills=(), fee="0", min_value="0", px="0.0399"):
+    ex = _vb(fills=fills, px=px, tag="virtual_base_usdt")
+    for f in ex._open_orders:
+        f.cum_fees_quote = Decimal(fee)
+    ex.connectors = {"bybit": SimpleNamespace(trading_rules={"ZIG-USDT": SimpleNamespace(
+        min_order_size=Decimal("0.01"), min_notional_size=Decimal(min_value), min_order_value=Decimal("0"),
+        min_base_amount_increment=Decimal("0.01"))})}
+    ex._strategy = SimpleNamespace(cancel=lambda **k: None, current_timestamp=1000.0)
+    placed = []
+    ex.place_order = lambda **k: placed.append(k) or f"tp{len(placed)}"
+    return ex, placed
+
+
+def test_usdt_no_fill_tp_rests_from_the_start_for_the_base_profit():
+    ex, placed = _usdt()
+    ex._refresh_standing_tp_order()
+    tp = Decimal("0.04") * Decimal("0.975")
+    assert len(placed) == 1 and placed[0]["side"] == TradeType.BUY and placed[0]["order_type"] == OrderType.LIMIT
+    assert placed[0]["price"] == pytest.approx(tp)
+    # the base's $4 buys 4/0.039 coins at the TP; 100 of them stay as USDT (the next base): the rest is the profit
+    assert placed[0]["amount"] == pytest.approx(Decimal("4") / tp - Decimal("100"))
+    assert ex._virtual_base_tp_reached() is False             # the cycle does not end on a price touch any more
+
+
+def test_usdt_after_a_safety_fill_tp_buys_sold_coins_plus_all_profit():
+    ex, placed = _usdt(fills=[(50, "0.0408")], fee="0.002")
+    ex._refresh_standing_tp_order()
+    blended = (Decimal("4.0") + Decimal("2.04")) / Decimal("150")
+    tp = blended * Decimal("0.975")
+    want = (Decimal("4.0") + Decimal("2.04") - Decimal("0.002")) / tp - Decimal("100")
+    assert placed[-1]["price"] == pytest.approx(tp)
+    assert placed[-1]["amount"] == pytest.approx(want)
+    assert placed[-1]["amount"] > Decimal("50")               # more than the coins sold: the profit is in it
+    usdt_left = Decimal("4.0") + Decimal("2.04") - Decimal("0.002") - placed[-1]["amount"] * tp
+    assert usdt_left == pytest.approx(Decimal("100") * tp)    # exactly the base at the take-profit price
+
+
+def test_usdt_cycle_ends_only_when_the_tp_has_filled():
+    ex, placed = _usdt()
+    ex._refresh_standing_tp_order()
+    assert ex._spot_standing_tp_filled() is False
+    amt = placed[0]["amount"]
+    ex._close_orders = [_CloseFill(amt / 2, placed[0]["price"])]
+    assert ex._spot_standing_tp_filled() is False             # half filled: still running
+    ex._close_orders = [_CloseFill(amt, placed[0]["price"])]
+    assert ex._spot_standing_tp_filled() is True
+
+
+def test_usdt_under_the_exchange_minimum_falls_back_to_the_booked_close():
+    ex, placed = _usdt(min_value="5", px="0.0389")            # the base's profit here is ~$0.10
+    ex._refresh_standing_tp_order()
+    assert placed == [] and ex._vb_tp_unplaceable is True
+    assert ex._virtual_base_tp_reached() is True              # price at the TP: booked close, profit stays in the base
+
+
+def test_usdt_shutdown_terminates_on_the_filled_tp_not_on_open_equals_close():
+    ex, placed = _usdt()
+    ex._refresh_standing_tp_order()
+    closed = []
+    ex.close_execution_by = lambda ct: closed.append(ct)
+    ex.close_type = CloseType.TAKE_PROFIT
+    ex._close_orders = [_CloseFill(placed[0]["amount"], placed[0]["price"])]
+    asyncio.run(ex.control_shutdown_process())
+    assert closed == [CloseType.TAKE_PROFIT]

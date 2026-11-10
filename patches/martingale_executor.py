@@ -133,11 +133,41 @@ class MartingaleDCAExecutor(DCAExecutor):
     #   - with no safety order filled there is nothing real to buy back: the cycle closes as TAKE_PROFIT as soon as the
     #     market is at the TP price of the booked base, and its P&L is the booked base's alone.
     VIRTUAL_BASE_TAG = "virtual_base"
+    # "virtual_base_usdt": the base was sold beforehand and its USDT is held (the watcher's base_usdt). The take-profit
+    # limit then buys the cycle's PROFIT too, not only the coins the safety orders sold: it is sized so that after it
+    # fills the USDT left is exactly the base at the take-profit price. With no safety order filled it still rests, at
+    # the booked base's take-profit price, for the base's profit. The cycle ends only when that limit has filled.
+    VB_USDT_TAG = "virtual_base_usdt"
 
     @property
     def _virtual_base(self) -> bool:
-        return (getattr(self.config, "level_id", None) == self.VIRTUAL_BASE_TAG
+        return (getattr(self.config, "level_id", None) in (self.VIRTUAL_BASE_TAG, self.VB_USDT_TAG)
                 and self.config.side == TradeType.SELL and len(self.config.prices) > 1)
+
+    @property
+    def _vb_usdt(self) -> bool:
+        return self._virtual_base and getattr(self.config, "level_id", None) == self.VB_USDT_TAG
+
+    _vb_tp_target: Optional[Decimal] = None     # coins the take-profit buys in total (base_usdt)
+    _vb_tp_unplaceable: bool = False            # base_usdt TP under the exchange minimum: fall back to a booked close
+    _vb_tp_started: bool = False
+
+    def _real_net_quote(self) -> Decimal:
+        """USDT the safety-order sells really brought in, after their fees."""
+        return sum([o.average_executed_price * o.executed_amount_base - (o.cum_fees_quote or Decimal("0"))
+                    for o in self._open_orders], Decimal("0"))
+
+    def _vb_usdt_target(self, tp_price: Decimal) -> Decimal:
+        """Coins the take-profit buys: all the USDT of the booked base and of the real sells, minus the base at the
+        take-profit price (which stays as USDT for the next cycle)."""
+        return (self._vb_price * self._vb_amount + self._real_net_quote()) / tp_price - self._vb_amount
+
+    def _vb_usdt_done(self) -> bool:
+        tgt = self._vb_tp_target
+        if tgt is None or tgt <= Decimal("0") or not self._close_orders:
+            return False
+        rule = self.connectors[self.config.connector_name].trading_rules[self.config.trading_pair]
+        return self.close_filled_amount >= tgt - max(rule.min_base_amount_increment, tgt * Decimal("1e-6"))
 
     @property
     def _vb_price(self) -> Decimal:
@@ -217,6 +247,8 @@ class MartingaleDCAExecutor(DCAExecutor):
         """No real fill yet and the market is at the booked base's take-profit price."""
         if not self._virtual_base or self.open_filled_amount > Decimal("0"):
             return False
+        if self._vb_usdt and not self._vb_tp_unplaceable:
+            return False                              # the cycle ends when the resting take-profit limit fills
         return self.current_market_price <= self._vb_tp_price
 
     # ── base order is MARKET, safety orders are LIMIT ──────────────────────────
@@ -300,6 +332,9 @@ class MartingaleDCAExecutor(DCAExecutor):
     async def control_task(self):
         await super().control_task()
         if self.status == RunnableStatus.RUNNING and self.config.take_profit:
+            if self._vb_usdt and not self._vb_tp_started:
+                self._vb_tp_started = True
+                self._place_standing_tp(self._now())          # the base's take-profit rests from the start
             self._service_standing_tp()
 
     def _service_standing_tp(self):
@@ -319,6 +354,10 @@ class MartingaleDCAExecutor(DCAExecutor):
         # Synchronous fill accounting only: the REST-polled exchange size can be
         # stale-large right after the TP fills and must never trigger a re-place.
         needed = self.open_filled_amount - self.close_filled_amount
+        if self._vb_usdt:
+            if self._vb_tp_target is None or self._vb_tp_unplaceable:
+                return
+            needed = self._vb_tp_target - self.close_filled_amount
         min_order_size = self.connectors[self.config.connector_name].trading_rules[
             self.config.trading_pair].min_order_size
         if needed < min_order_size:
@@ -361,6 +400,8 @@ class MartingaleDCAExecutor(DCAExecutor):
         prior TP (tracked in self._close_orders) before placing the new one, so
         only one TP rests on the book at a time.
         """
+        if self._vb_usdt:
+            return self._refresh_vb_usdt_tp()
         if not self.config.take_profit or self.open_filled_amount == Decimal("0"):
             return
         avg_price = self.current_position_average_price
@@ -436,12 +477,47 @@ class MartingaleDCAExecutor(DCAExecutor):
                     f"(avg_entry={avg_price:.4f}, tp={self.config.take_profit:.2%}, type={order_type.name})"
                 )
 
+    def _refresh_vb_usdt_tp(self):
+        """base_usdt: (re)place the one take-profit limit, sized to buy the cycle's whole profit in coins."""
+        if not self.config.take_profit:
+            return
+        if self.open_filled_amount > Decimal("0"):
+            tp_price, close_side, order_type = self._tp_price_and_side()
+        else:
+            tp_price, close_side, order_type = self._vb_tp_price, TradeType.BUY, OrderType.LIMIT
+        for tracked in list(self._close_orders):
+            self._strategy.cancel(connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
+                                  order_id=tracked.order_id)
+            self._close_orders.remove(tracked)
+        target = self._vb_usdt_target(tp_price)
+        amount = target - self.close_filled_amount
+        rule = self.connectors[self.config.connector_name].trading_rules[self.config.trading_pair]
+        min_value = max(rule.min_notional_size or Decimal("0"), getattr(rule, "min_order_value", None) or Decimal("0"))
+        if amount < rule.min_order_size or amount * tp_price < min_value:
+            # too small to be an order: the booked close takes over and the profit stays in the base's USDT
+            self._vb_tp_unplaceable = True
+            self._vb_tp_target = None
+            self.logger().warning(f"base_usdt take-profit {amount} @ {tp_price} is under the exchange minimum: "
+                                  f"booked close, the profit stays in the base")
+            return
+        self._vb_tp_unplaceable = False
+        self._vb_tp_target = target
+        order_id = self.place_order(connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
+                                    order_type=order_type, amount=amount, price=tp_price, side=close_side,
+                                    position_action=PositionAction.CLOSE)
+        if order_id:
+            self._close_orders.append(TrackedOrder(order_id=order_id))
+            self.logger().info(f"Standing TP (base_usdt) placed: BUY {amount} @ {tp_price:.6f} "
+                               f"(target {target} coins: real sold {self.open_filled_amount} + profit)")
+
     # ── take profit: rely on the standing order, don't market-close ────────────
 
     def _spot_standing_tp_filled(self) -> bool:
         """True on a spot connector once the standing take-profit has closed everything that was opened."""
         if self.is_perpetual_connector(self.config.connector_name):
             return False
+        if self._vb_usdt:
+            return self._vb_usdt_done()
         if not self._close_orders or self.open_filled_amount <= Decimal("0"):
             return False
         return math.isclose(self.open_filled_amount, self.close_filled_amount, rel_tol=1e-9)
@@ -530,7 +606,11 @@ class MartingaleDCAExecutor(DCAExecutor):
         open_filled_amount — the same exit condition the stock code uses, just
         without the dangerous branch that gets there via the wrong path.
         """
-        if math.isclose(self.open_filled_amount, self.close_filled_amount):
+        if self._vb_usdt and not self._vb_tp_unplaceable:
+            if self._vb_usdt_done():
+                self.close_execution_by(self.close_type)
+                return
+        elif math.isclose(self.open_filled_amount, self.close_filled_amount):
             self.close_execution_by(self.close_type)
             return
 
