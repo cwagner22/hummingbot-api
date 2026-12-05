@@ -968,12 +968,14 @@ class HyperliquidPerpetualDerivative(PerpetualDerivativePyBase):
         except asyncio.CancelledError:
             raise
         except Exception as request_error:
+            # A failed status READ (HTTP 429 rate limit, 5xx, network) proves nothing about the order, so it is NOT
+            # counted as "order not found". Counting it marked resting orders "lost" after three rate-limited polls,
+            # and hummingbot's _lost_orders_update_polling_loop then CANCELLED them on the venue: martingale
+            # take-profits vanished this way (TAO 2026-12-05 00:17:30 "considered lost" -> canceled 00:17:32).
             self.logger().warning(
-                f"Error fetching status update for the active order {order.client_order_id}: {request_error}.",
+                f"Error fetching status update for the active order {order.client_order_id}: {request_error}. "
+                f"Not counted as not-found; retried next poll.",
             )
-            self.logger().debug(
-                f"Order {order.client_order_id} not found counter: {self._order_tracker._order_not_found_records.get(order.client_order_id, 0)}")
-            await self._order_tracker.process_order_not_found(order.client_order_id)
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
         client_order_id = tracked_order.client_order_id
