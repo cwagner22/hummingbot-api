@@ -94,6 +94,15 @@ class AsyncDatabaseManager:
                 "gateway_amm_positions", "position_rent_refunded",
                 "ALTER TABLE gateway_amm_positions ADD COLUMN position_rent_refunded NUMERIC(30,18)"
             ),
+            # Live executor state snapshot, refreshed every control-loop tick while an
+            # executor is RUNNING/SHUTTING_DOWN. Lets restore_persisted_executors() resume
+            # a martingale executor's own cycle (tracked orders, fill accounting, standing-TP
+            # and virtual-base bookkeeping) across a hummingbot-api restart instead of losing
+            # it — see ExecutorService.restore_persisted_executors / get_persistable_state.
+            (
+                "executors", "live_state",
+                "ALTER TABLE executors ADD COLUMN live_state TEXT"
+            ),
         ]
         for table, column, sql in migrations:
             try:
@@ -112,12 +121,28 @@ class AsyncDatabaseManager:
                         await conn.execute(text(statement))
                     logger.info(f"Migration: added {column} to {table}")
             except Exception as e:
-                # Column-already-exists is expected on repeat startups
-                err_msg = str(e).lower()
-                if "already exists" in err_msg or "duplicate column" in err_msg:
+                if self._is_duplicate_column_error(e):
+                    # Column-already-exists is expected on repeat startups
                     logger.debug(f"Migration check for {table}.{column}: {e}")
                 else:
-                    logger.warning(f"Unexpected migration error for {table}.{column}: {e}")
+                    message = f"Migration failed for {table}.{column}: {e}"
+                    logger.error(message)
+                    raise RuntimeError(message) from e
+
+    @staticmethod
+    def _is_duplicate_column_error(e: Exception) -> bool:
+        """True for Postgres' column-already-exists, however the driver wraps it.
+
+        SQLAlchemy exposes the driver's own exception via `.orig`; match on that first
+        since the string test below also matches the statement text, so an ALTER that
+        mentions a type or index name containing "already exists" would otherwise be
+        misclassified as benign.
+        """
+        orig = getattr(e, "orig", None)
+        if orig is not None:
+            return orig.__class__.__name__ == "DuplicateColumnError"
+        err_msg = str(e).lower()
+        return "already exists" in err_msg or "duplicate column" in err_msg
 
     async def _drop_hummingbot_tables(self, conn):
         """Drop Hummingbot's native database tables since we use custom ones."""

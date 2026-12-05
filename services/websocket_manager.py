@@ -192,8 +192,9 @@ class WebSocketManager:
                     if not feed.ready:
                         continue
                     # Read on the event loop, where the feed's deque is written. Reading it from a worker
-                    # thread raced the feed's own appends/clears ("deque mutated during iteration"), and
-                    # that RuntimeError was taken for a client disconnect: the subscription died silently.
+                    # thread (e.g. via asyncio.to_thread) raced the feed's own appends/clears ("deque
+                    # mutated during iteration"), and that RuntimeError was taken for a client disconnect:
+                    # the subscription died silently. Never move this read off the event loop.
                     df = feed.candles_df
                     if df is None or df.empty:
                         continue
@@ -202,25 +203,20 @@ class WebSocketManager:
                     if new_candle:
                         # New candle row appeared — send full history
                         sub.last_sent_candle_ts = latest_ts
-                        records = df.tail(sub.max_records).to_dict(orient="records")
-                        await self._send_json(websocket, {
-                            "type": "candles",
-                            "subscription_id": sub.subscription_id,
-                            "data": records,
-                            "timestamp": time.time(),
-                        })
+                        msg_type = "candles"
+                        payload = df.tail(sub.max_records).to_dict(orient="records")
                     else:
                         # Live candle update — send only the last candle
-                        last_record = df.iloc[-1].to_dict()
-                        await self._send_json(websocket, {
-                            "type": "candle_update",
-                            "subscription_id": sub.subscription_id,
-                            "data": last_record,
-                            "timestamp": time.time(),
-                        })
-                except (WebSocketDisconnect, _ClientDisconnected, ConnectionError):
-                    logger.info(f"WebSocket disconnected, stopping candles push [{sub.subscription_id}]")
-                    break
+                        msg_type = "candle_update"
+                        payload = df.iloc[-1].to_dict()
+                    sent = await self._send_or_stop(websocket, sub, msg_type, {
+                        "type": msg_type,
+                        "subscription_id": sub.subscription_id,
+                        "data": payload,
+                        "timestamp": time.time(),
+                    })
+                    if not sent:
+                        break
                 except Exception as e:
                     logger.error(f"Candles push error [{sub.subscription_id}]: {e}")
         except asyncio.CancelledError:
@@ -245,15 +241,14 @@ class WebSocketManager:
                     bids = snapshot[0].head(sub.depth)[["price", "amount"]].values.tolist()
                     asks = snapshot[1].head(sub.depth)[["price", "amount"]].values.tolist()
 
-                    await self._send_json(websocket, {
+                    sent = await self._send_or_stop(websocket, sub, "order_book", {
                         "type": "order_book",
                         "subscription_id": sub.subscription_id,
                         "data": {"bids": bids, "asks": asks},
                         "timestamp": time.time(),
                     })
-                except (WebSocketDisconnect, _ClientDisconnected, ConnectionError):
-                    logger.info(f"WebSocket disconnected, stopping order book push [{sub.subscription_id}]")
-                    break
+                    if not sent:
+                        break
                 except Exception as e:
                     logger.error(f"Order book push error [{sub.subscription_id}]: {e}")
         except asyncio.CancelledError:
@@ -301,15 +296,14 @@ class WebSocketManager:
                     # Drain the buffer
                     trades = sub.trade_buffer[:]
                     sub.trade_buffer.clear()
-                    await self._send_json(websocket, {
+                    sent = await self._send_or_stop(websocket, sub, "trades", {
                         "type": "trades",
                         "subscription_id": sub.subscription_id,
                         "data": trades,
                         "timestamp": time.time(),
                     })
-                except (WebSocketDisconnect, _ClientDisconnected, ConnectionError):
-                    logger.info(f"WebSocket disconnected, stopping trades push [{sub.subscription_id}]")
-                    break
+                    if not sent:
+                        break
                 except Exception as e:
                     logger.error(f"Trades push error [{sub.subscription_id}]: {e}")
         except asyncio.CancelledError:
@@ -319,12 +313,33 @@ class WebSocketManager:
 
     @staticmethod
     async def _send_json(websocket: WebSocket, data: dict):
-        """Send, turning Starlette's send-after-close RuntimeError into ConnectionError: only a failed SEND
-        means the client is gone, so the push loops stop on that and nothing else."""
+        """Send, turning Starlette's send-after-close RuntimeError into ConnectionError: only a failed
+        SEND means the client is gone, so the push loops stop on that and nothing else. A bare RuntimeError
+        from elsewhere (e.g. a fetch) must NOT be caught as a disconnect -- it stays a logged-and-retried
+        error, or every transient read error would silently end one subscription while other streams on
+        the same socket stay up."""
         try:
             await websocket.send_json(data)
         except RuntimeError as e:
             raise ConnectionError(str(e)) from e
+
+    @staticmethod
+    async def _send_or_stop(websocket: WebSocket, sub: Subscription, msg_type: str, message: dict) -> bool:
+        """Push one frame; return False when the client is gone and the loop must stop.
+
+        Only the send is guarded, via _send_json so a Starlette send-after-close RuntimeError arrives
+        here already translated to ConnectionError -- this catches (WebSocketDisconnect,
+        _ClientDisconnected, ConnectionError) and deliberately NOT a bare RuntimeError, so a RuntimeError
+        raised by a *fetch* (connector still initialising, transient upstream error) stays a service
+        fault that the caller's `except Exception` branch logs and retries, rather than silently ending
+        the subscription. Mirrors services/executor_ws_manager.py.
+        """
+        try:
+            await WebSocketManager._send_json(websocket, message)
+            return True
+        except (WebSocketDisconnect, _ClientDisconnected, ConnectionError):
+            logger.info(f"WebSocket disconnected, stopping {msg_type} push [{sub.subscription_id}]")
+            return False
 
     @staticmethod
     async def _send_error(websocket: WebSocket, message: str):

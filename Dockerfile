@@ -33,7 +33,9 @@ COPY --from=builder /opt/conda/envs/hummingbot-api /opt/conda/envs/hummingbot-ap
 WORKDIR /hummingbot-api
 
 # Copy only necessary application files
-COPY main.py config.py deps.py ./
+# version.py: upstream now reads VERSION from this module (main.py / routers/system.py
+# both `from version import VERSION`) — added 2026-12 sync, must ship with the image.
+COPY main.py version.py config.py deps.py ./
 COPY models ./models
 COPY routers ./routers
 COPY services ./services

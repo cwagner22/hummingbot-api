@@ -70,6 +70,19 @@ services:
       # "'TradeRequest' object has no attribute 'trigger'" and the martingale
       # watcher was left holding a position with no take-profit.
       - ./models/trading.py:/hummingbot-api/models/trading.py:ro
+      # Executor persistence across a restart (2026-12): executors.live_state column +
+      # restore_persisted_executors(). NOT required for a fresh deploy — a rebuild
+      # bakes all four of these in together, which is the recommended path here
+      # because they are interdependent (main.py calls a new ExecutorService method
+      # that reads a new ExecutorRepository method and a new model column) and a
+      # partially-mounted call chain fails silently (see the 2026-09-11 lesson above).
+      # Uncomment only for a fast no-rebuild iteration where ALL FOUR are mounted
+      # together, never a subset, and only after `docker compose up -d --no-deps`:
+      # - ./main.py:/hummingbot-api/main.py:ro
+      # - ./database/models.py:/hummingbot-api/database/models.py:ro
+      # - ./database/connection.py:/hummingbot-api/database/connection.py:ro
+      # - ./database/repositories/executor_repository.py:/hummingbot-api/database/repositories/executor_repository.py:ro
+      # - ./services/executor_service.py:/hummingbot-api/services/executor_service.py:ro
       # Host metrics: mount the host's /proc read-only so the /system/resources
       # route reports HOST CPU/RAM/load instead of the container's.
       - /proc:/host/proc:ro

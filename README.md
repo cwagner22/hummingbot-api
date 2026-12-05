@@ -58,7 +58,7 @@ Use your API username and password for all requests. **Do not open port 8000 on 
 | `make deploy` | Start all services (API, PostgreSQL, EMQX) |
 | `make stop` | Stop all services |
 | `make run` | Run API locally in dev mode |
-| `make install` | Install conda environment for development |
+| `make install` | Install the uv-managed virtual environment for development |
 | `make build` | Build Docker image |
 | `make tailscale-status` | Show Tailscale connection + serve (proxy) status |
 | `make doctor` | Verify dependencies, `.env`, containers, port exposure and API access |
@@ -170,8 +170,14 @@ The `.env` file contains all configuration. Key settings:
 USERNAME=admin              # API username
 PASSWORD=admin              # API password
 CONFIG_PASSWORD=admin       # Encrypts bot credentials
+DEBUG_MODE=false            # Verbose logging and reload
 DATABASE_URL=...            # PostgreSQL connection
 GATEWAY_URL=...             # Gateway URL (for DEX)
+
+# Performance snapshots and backtests
+PERFORMANCE_EXECUTOR_SNAPSHOT_INTERVAL=60   # Seconds between live executor snapshots
+PERFORMANCE_RETENTION_DAYS=0                # Delete snapshots older than N days; 0 keeps them forever
+BACKTESTING_MAX_CONCURRENT=1                # Backtests allowed to run at once (one core each)
 
 # Tailscale (recommended for production)
 TAILSCALE_ENABLED=true
@@ -185,6 +191,11 @@ TAILSCALE_HOSTNAME=hummingbot-api   # MagicDNS hostname on your tailnet
 # API_BIND=127.0.0.1
 # DB_BIND=127.0.0.1
 ```
+
+These are the settings most deployments touch, not the full list: `config.py` is the authoritative
+list of every setting, its default and what it does. The `.env` that `setup.sh` generates also carries
+the optional `PERFORMANCE_`, `IDEMPOTENCY_`, `BACKTESTING_`, `MARKET_DATA_`, `CORS_` and `AWS_` groups
+as commented-out lines showing their defaults, so you can see and override them without leaving the file.
 
 Edit `.env` and restart with `make deploy` to apply changes.
 
@@ -271,11 +282,24 @@ curl -u YOUR_USERNAME:YOUR_PASSWORD http://hummingbot-api:8000/
 
 Full API documentation at http://localhost:8000/docs
 
+### Idempotent order placement
+
+`POST /trading/orders` accepts an optional `Idempotency-Key` header. Pass one and a retried
+request (socket timeout, load-balancer retry, double-click) is safe: a repeat with the same key
+and the same body replays the original response instead of placing a second order, marked with
+an `Idempotency-Replayed: true` response header. Without the header, nothing changes — every
+existing client keeps working exactly as before.
+
+- Same key, same body, original still placing it → `409` with `Retry-After`. Retry; this is the
+  trade-off that avoids a duplicate order, not a failure.
+- Same key, different body → `422`. The key was reused for a different request.
+- Claims are swept and pruned automatically (`IDEMPOTENCY_IN_FLIGHT_TIMEOUT_SECONDS`,
+  `IDEMPOTENCY_RETENTION_DAYS` — see [Configuration](#configuration)).
+
 ## Development
 
 ```bash
-make install              # Create conda environment
-conda activate hummingbot-api
+make install              # Create the uv-managed virtual environment
 make run                  # Run with hot-reload
 ```
 

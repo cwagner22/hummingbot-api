@@ -1,14 +1,25 @@
+import logging
 from datetime import datetime
 from decimal import Decimal
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import Order
 
+logger = logging.getLogger(__name__)
+
 
 class OrderRepository:
+    # Client order ids are batched into `IN (...)` clauses of at most this size so a
+    # connector with a very large book does not build an unbounded bind-parameter list.
+    CLIENT_ID_CHUNK_SIZE = 500
+
+    # Default cap for `get_active_orders`. Callers that need the complete book
+    # (connector startup, for instance) must pass `limit=None`.
+    DEFAULT_ACTIVE_ORDERS_LIMIT = 1000
+
     def __init__(self, session: AsyncSession):
         self.session = session
 
@@ -26,6 +37,27 @@ class OrderRepository:
         )
         return result.scalar_one_or_none()
 
+    async def get_orders_by_client_ids(self, client_order_ids: List[str]) -> List[Order]:
+        """Get the orders matching a batch of client order IDs.
+
+        Batched sibling of `get_order_by_client_id`: one query per `CLIENT_ID_CHUNK_SIZE`
+        ids instead of one round trip per id. Ids with no row are simply absent from the
+        result; no status filter is applied, so rows already in a terminal state come back
+        too and can still be corrected.
+        """
+        if not client_order_ids:
+            return []
+
+        orders: List[Order] = []
+        ids = list(client_order_ids)
+        for start in range(0, len(ids), self.CLIENT_ID_CHUNK_SIZE):
+            chunk = ids[start:start + self.CLIENT_ID_CHUNK_SIZE]
+            result = await self.session.execute(
+                select(Order).where(Order.client_order_id.in_(chunk))
+            )
+            orders.extend(result.scalars().all())
+        return orders
+
     async def update_order_status(self, client_order_id: str, status: str,
                                   error_message: Optional[str] = None) -> Optional[Order]:
         """Update order status and optional error message."""
@@ -38,8 +70,8 @@ class OrderRepository:
         return order
 
     async def update_order_fill(self, client_order_id: str, filled_amount: Decimal,
-                              average_fill_price: Decimal, fee_paid: Decimal = None,
-                              fee_currency: str = None, exchange_order_id: str = None) -> Optional[Order]:
+                                average_fill_price: Decimal, fee_paid: Decimal = None,
+                                fee_currency: str = None, exchange_order_id: str = None) -> Optional[Order]:
         """Add one fill to an order, atomically.
 
         One order can fill in several pieces in the same millisecond (Hyperliquid
@@ -92,30 +124,31 @@ class OrderRepository:
         )
         return result.scalar_one_or_none()
 
-    async def get_orders(self, account_name: Optional[str] = None, 
-                        connector_name: Optional[str] = None,
-                        trading_pair: Optional[str] = None, 
-                        status: Optional[str] = None,
-                        start_time: Optional[int] = None, 
-                        end_time: Optional[int] = None,
-                        limit: int = 100, offset: int = 0,
-                        order_ids: Optional[List[str]] = None) -> List[Order]:
-        """Get orders with filtering and pagination."""
-        query = select(Order)
-        
-        # Apply filters
+    @staticmethod
+    def _filter_orders(query, account_names: Optional[List[str]] = None,
+                       connector_names: Optional[List[str]] = None,
+                       trading_pairs: Optional[List[str]] = None,
+                       status: Optional[str] = None,
+                       start_time: Optional[int] = None,
+                       end_time: Optional[int] = None,
+                       order_ids: Optional[List[str]] = None):
+        """Apply the order-history filters shared by `get_orders` and `count_orders`.
+
+        `account_names=None` means every account; an empty list matches none.
+
+        OURS: `order_ids` looks up specific orders by id. Without it a caller has to fetch
+        the newest N and filter client-side, which returns "not found" for any order that
+        has aged out of that window -- a silent false negative indistinguishable from a
+        cancelled order (used by the /trading/orders/fills reconciliation path).
+        """
         if order_ids:
-            # Looking up specific orders by id. Without this the caller has to
-            # fetch the newest N and filter client-side, which returns "not
-            # found" for any order that has aged out of that window -- a silent
-            # false negative indistinguishable from a cancelled order.
             query = query.where(Order.client_order_id.in_(order_ids))
-        if account_name:
-            query = query.where(Order.account_name == account_name)
-        if connector_name:
-            query = query.where(Order.connector_name == connector_name)
-        if trading_pair:
-            query = query.where(Order.trading_pair == trading_pair)
+        if account_names is not None:
+            query = query.where(Order.account_name.in_(account_names))
+        if connector_names:
+            query = query.where(Order.connector_name.in_(connector_names))
+        if trading_pairs:
+            query = query.where(Order.trading_pair.in_(trading_pairs))
         if status:
             query = query.where(Order.status == status)
         if start_time:
@@ -124,22 +157,70 @@ class OrderRepository:
         if end_time:
             end_dt = datetime.fromtimestamp(end_time / 1000)
             query = query.where(Order.created_at <= end_dt)
-        
-        # Apply ordering and pagination
-        query = query.order_by(Order.created_at.desc())
-        query = query.limit(limit).offset(offset)
-        
+        return query
+
+    async def get_orders(self, account_names: Optional[List[str]] = None,
+                         connector_names: Optional[List[str]] = None,
+                         trading_pairs: Optional[List[str]] = None,
+                         status: Optional[str] = None,
+                         start_time: Optional[int] = None,
+                         end_time: Optional[int] = None,
+                         limit: int = 100,
+                         before: Optional[Tuple[datetime, str]] = None,
+                         order_ids: Optional[List[str]] = None) -> List[Order]:
+        """Get orders newest first, keyset-paginated on (created_at, client_order_id).
+
+        `before` is the (created_at, client_order_id) of the last order already served;
+        only orders strictly older than it come back. created_at alone is not unique --
+        orders placed in the same microsecond share it -- so client_order_id breaks the
+        tie in both the ordering and the cut, and no order is skipped or served twice.
+        """
+        query = self._filter_orders(
+            select(Order), account_names, connector_names, trading_pairs, status, start_time, end_time,
+            order_ids=order_ids,
+        )
+        if before is not None:
+            # A row-value comparison, not the equivalent OR: PostgreSQL derives
+            # `created_at <= cursor` from it as a range bound on ix_orders_created_at, so a
+            # deep page starts at the cursor. The OR runs as a filter that walks every
+            # newer order first, making each page cost linear in how deep it is.
+            query = query.where(tuple_(Order.created_at, Order.client_order_id) < tuple_(*before))
+
+        query = query.order_by(Order.created_at.desc(), Order.client_order_id.desc()).limit(limit)
+
         result = await self.session.execute(query)
         return result.scalars().all()
 
+    async def count_orders(self, account_names: Optional[List[str]] = None,
+                           connector_names: Optional[List[str]] = None,
+                           trading_pairs: Optional[List[str]] = None,
+                           status: Optional[str] = None,
+                           start_time: Optional[int] = None,
+                           end_time: Optional[int] = None,
+                           order_ids: Optional[List[str]] = None) -> int:
+        """Count the orders `get_orders` would page through with the same filters."""
+        query = self._filter_orders(
+            select(func.count()).select_from(Order),
+            account_names, connector_names, trading_pairs, status, start_time, end_time,
+            order_ids=order_ids,
+        )
+        result = await self.session.execute(query)
+        return result.scalar_one()
+
     async def get_active_orders(self, account_name: Optional[str] = None,
-                              connector_name: Optional[str] = None,
-                              trading_pair: Optional[str] = None) -> List[Order]:
-        """Get active orders (SUBMITTED, OPEN, PARTIALLY_FILLED, PENDING_CANCEL)."""
+                                connector_name: Optional[str] = None,
+                                trading_pair: Optional[str] = None,
+                                limit: Optional[int] = DEFAULT_ACTIVE_ORDERS_LIMIT) -> List[Order]:
+        """Get active orders (SUBMITTED, OPEN, PARTIALLY_FILLED, PENDING_CANCEL).
+
+        `limit` caps how many rows come back, newest first; pass `limit=None` to get the
+        whole book with no cap. A query that reaches the cap logs a warning, so a
+        truncated result is never silent.
+        """
         query = select(Order).where(
             Order.status.in_(["SUBMITTED", "OPEN", "PARTIALLY_FILLED", "PENDING_CANCEL"])
         )
-        
+
         # Apply filters
         if account_name:
             query = query.where(Order.account_name == account_name)
@@ -147,15 +228,26 @@ class OrderRepository:
             query = query.where(Order.connector_name == connector_name)
         if trading_pair:
             query = query.where(Order.trading_pair == trading_pair)
-        
-        query = query.order_by(Order.created_at.desc()).limit(1000)
-        
+
+        query = query.order_by(Order.created_at.desc())
+        if limit is not None:
+            query = query.limit(limit)
+
         result = await self.session.execute(query)
-        return result.scalars().all()
+        orders = result.scalars().all()
+
+        if limit is not None and len(orders) >= limit:
+            logger.warning(
+                f"get_active_orders returned {len(orders)} orders, reaching its limit of {limit}; "
+                f"older active orders may have been truncated "
+                f"(account={account_name}, connector={connector_name}, trading_pair={trading_pair})"
+            )
+
+        return orders
 
     async def get_orders_summary(self, account_name: Optional[str] = None,
-                               start_time: Optional[int] = None,
-                               end_time: Optional[int] = None) -> Dict:
+                                 start_time: Optional[int] = None,
+                                 end_time: Optional[int] = None) -> Dict:
         """Get order summary statistics using a single DB-level aggregate query."""
         query = select(Order.status, func.count()).group_by(Order.status)
 

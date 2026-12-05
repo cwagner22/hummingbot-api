@@ -44,10 +44,11 @@ import asyncio
 import logging
 import math
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
 from hummingbot.core.event.events import OrderFilledEvent
 from hummingbot.logger import HummingbotLogger
@@ -654,5 +655,127 @@ class MartingaleDCAExecutor(DCAExecutor):
             self._refresh_standing_tp_order()
 
         await asyncio.sleep(5.0)
+
+    # ── persistence across a hummingbot-api restart ─────────────────────────────
+    #
+    # Executors live only in the API process's memory; any restart (deliberate or
+    # not) used to wipe every one of them, leaving the watcher's degraded fallback
+    # (reattach_orphan / HALT on orphaned spot orders) as the only recovery path.
+    # These two methods are the executor's half of the fix: ExecutorService calls
+    # get_persistable_state() once per control-loop tick and stores the result
+    # verbatim (executors.live_state); on the next startup it resolves every order
+    # id back to a real InFlightOrder (venue- or ledger-verified — see
+    # ExecutorService._resolve_restored_order, never guessed here) and calls
+    # restore_from_persisted_state() on a freshly constructed instance before
+    # start()ing it. Deliberately generic: nothing here is specific to perp vs
+    # spot, to any one coin, or to a particular virtual-base mode — every field
+    # below is read from self.config / self._* attributes that already exist for
+    # every martingale_executor, on every connector, in every mode.
+
+    @staticmethod
+    def _tracked_order_to_dict(tracked: TrackedOrder) -> Dict[str, Any]:
+        return {
+            "order_id": tracked.order_id,
+            # Full InFlightOrder fidelity (fees, fills, exchange_order_id) — the
+            # restore-time fallback of last resort if neither the connector nor
+            # the order ledger still knows about this order (see
+            # ExecutorService._resolve_restored_order). Never used to resurrect
+            # an order as still-open; only accepted there if already terminal.
+            "order_json": tracked.order.to_json() if tracked.order is not None else None,
+        }
+
+    def get_persistable_state(self) -> Dict[str, Any]:
+        """Everything needed to resume this executor's own cycle after a restart.
+
+        Returned as JSON-safe primitives only (Decimals/enums as str/name) —
+        ExecutorService stores this verbatim and hands it back unchanged on restore.
+        """
+        return {
+            "schema_version": 1,
+            "status": self.status.name,
+            "close_type": self.close_type.name if self.close_type else None,
+            "close_timestamp": self.close_timestamp,
+            "current_retries": self._current_retries,
+            "trailing_stop_trigger_pct": (
+                str(self._trailing_stop_trigger_pct) if self._trailing_stop_trigger_pct is not None else None
+            ),
+            "total_executed_amount_backup": str(self._total_executed_amount_backup),
+            "held_position_orders": self._held_position_orders,
+            "open_orders": [self._tracked_order_to_dict(o) for o in self._open_orders],
+            "close_orders": [self._tracked_order_to_dict(o) for o in self._close_orders],
+            "failed_orders": [self._tracked_order_to_dict(o) for o in self._failed_orders],
+            # standing-TP service bookkeeping (re-derived at restore, see restore_from_persisted_state)
+            "tp_verify_retries": self._tp_verify_retries,
+            # virtual_base / virtual_base_usdt bookkeeping
+            "vb_tp_target": str(self._vb_tp_target) if self._vb_tp_target is not None else None,
+            "vb_tp_unplaceable": self._vb_tp_unplaceable,
+            "vb_tp_started": self._vb_tp_started,
+            "vb_prior_coins": str(self._vb_prior_coins),
+            "vb_prior_quote": str(self._vb_prior_quote),
+            "vb_close_price": str(self._vb_close_price) if self._vb_close_price is not None else None,
+        }
+
+    def restore_from_persisted_state(self, state: Dict[str, Any], resolved_orders: Dict[str, InFlightOrder]) -> None:
+        """Populate a freshly constructed instance from a persisted snapshot.
+
+        Called by ExecutorService BEFORE start(): resolved_orders maps order_id ->
+        an already-verified InFlightOrder (live from the connector's order tracker,
+        rebuilt from this API's own order ledger, or — only if already terminal —
+        from this executor's own last snapshot). An order_id with no entry here
+        means ExecutorService could not confirm its fate at all; by contract it
+        never calls this method in that case (the whole executor is left
+        unrestored instead), so every tracked order below is guaranteed to have
+        at least a client_order_id even in the rare case its InFlightOrder is None.
+        """
+        def _rebuild(entries: Optional[List[Dict[str, Any]]]) -> List[TrackedOrder]:
+            rebuilt = []
+            for entry in entries or []:
+                order_id = entry.get("order_id")
+                if not order_id:
+                    continue
+                tracked = TrackedOrder(order_id=order_id)
+                tracked.order = resolved_orders.get(order_id)
+                rebuilt.append(tracked)
+            return rebuilt
+
+        self._open_orders = _rebuild(state.get("open_orders"))
+        self._close_orders = _rebuild(state.get("close_orders"))
+        self._failed_orders = _rebuild(state.get("failed_orders"))
+        self._held_position_orders = list(state.get("held_position_orders") or [])
+
+        self._current_retries = int(state.get("current_retries") or 0)
+        tsp = state.get("trailing_stop_trigger_pct")
+        self._trailing_stop_trigger_pct = Decimal(tsp) if tsp is not None else None
+        self._total_executed_amount_backup = Decimal(str(state.get("total_executed_amount_backup") or "0"))
+
+        close_type_name = state.get("close_type")
+        self.close_type = CloseType[close_type_name] if close_type_name else None
+        self.close_timestamp = state.get("close_timestamp")
+        status_name = state.get("status") or "RUNNING"
+        self._status = (
+            RunnableStatus[status_name] if status_name in RunnableStatus.__members__ else RunnableStatus.RUNNING
+        )
+
+        # Standing-TP bookkeeping: NEVER trust the persisted timestamp as "recent" —
+        # it necessarily predates the restart, and the venue may have moved or a
+        # fill may have landed while the API was down. Backdating it past
+        # TP_SETTLE_SECONDS/TP_VERIFY_SECONDS makes the very first control_task
+        # tick run _service_standing_tp()'s verify branch immediately: it re-prices
+        # only if the resting TP (now venue/ledger-verified via resolved_orders) is
+        # short, and is a no-op — no cancel, no new order — if it is already right,
+        # which is what makes "continue without duplicating orders" hold even when
+        # nothing actually changed while the API was down.
+        self._tp_last_placed_ts = (self._now() or 0.0) - (self.TP_SETTLE_SECONDS + self.TP_VERIFY_SECONDS + 1.0)
+        self._tp_refresh_due = None
+        self._tp_verify_retries = int(state.get("tp_verify_retries") or 0)
+
+        vb_target = state.get("vb_tp_target")
+        self._vb_tp_target = Decimal(vb_target) if vb_target is not None else None
+        self._vb_tp_unplaceable = bool(state.get("vb_tp_unplaceable", False))
+        self._vb_tp_started = bool(state.get("vb_tp_started", False))
+        self._vb_prior_coins = Decimal(str(state.get("vb_prior_coins") or "0"))
+        self._vb_prior_quote = Decimal(str(state.get("vb_prior_quote") or "0"))
+        vb_close = state.get("vb_close_price")
+        self._vb_close_price = Decimal(vb_close) if vb_close is not None else None
 
 

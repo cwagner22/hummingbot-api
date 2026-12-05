@@ -17,7 +17,9 @@ class TradeRequest(BaseModel):
     amount: Decimal = Field(description="Amount to trade", gt=0)
     order_type: Literal["LIMIT", "MARKET", "LIMIT_MAKER"] = Field(default="LIMIT", description="Type of order")
     price: Optional[Decimal] = Field(default=None, description="Price for limit orders")
-    position_action: Literal["OPEN", "CLOSE"] = Field(default="OPEN", description="Position action for perpetual contracts (OPEN/CLOSE)")
+    position_action: Literal["OPEN", "CLOSE"] = Field(
+        default="OPEN", description="Position action for perpetual contracts (OPEN/CLOSE)"
+    )
     trigger: Optional[Dict[str, Any]] = Field(
         default=None,
         description=(

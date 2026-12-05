@@ -7,12 +7,14 @@ import asyncio
 import json
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Dict, List, Optional, Type
 
 from fastapi import HTTPException
+from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.strategy_v2.executors.arbitrage_executor.arbitrage_executor import ArbitrageExecutor
 from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
 from hummingbot.strategy_v2.executors.data_types import ExecutorConfigBase
@@ -35,8 +37,16 @@ from hummingbot.strategy_v2.executors.twap_executor.twap_executor import TWAPExe
 from hummingbot.strategy_v2.executors.xemm_executor.data_types import XEMMExecutorConfig
 from hummingbot.strategy_v2.executors.xemm_executor.xemm_executor import XEMMExecutor
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
+from sqlalchemy.exc import IntegrityError
 
-from database import AsyncDatabaseManager, ExecutorRepository, GatewayCLMMRepository, GatewaySwapRepository
+from database import (
+    AsyncDatabaseManager,
+    ExecutorPerformanceRepository,
+    ExecutorRepository,
+    GatewayCLMMRepository,
+    GatewaySwapRepository,
+    OrderRepository,
+)
 from models.executors import PositionHold
 from services.gateway_client import get_native_gas_token
 from services.trading_service import AccountTradingInterface, TradingService
@@ -119,6 +129,11 @@ class ExecutorService:
     # poller creates it on discovery, which is far slower than the control loop's tick.
     LP_RENT_RETRY_SECONDS = 30.0
 
+    # How often the retention sweep runs, once it is enabled at all. Deleting rows older
+    # than N days does not get more correct for being done every minute, and the sweep is
+    # a DELETE over two tables sharing the control loop's tick.
+    PERFORMANCE_PRUNE_INTERVAL_SECONDS = 3600.0
+
     # Mapping of executor type strings to (executor_class, config_class)
     EXECUTOR_REGISTRY: Dict[str, tuple[Type[ExecutorBase], Type[ExecutorConfigBase]]] = {
         "position_executor": (PositionExecutor, PositionExecutorConfig),
@@ -145,7 +160,9 @@ class ExecutorService:
         db_manager: AsyncDatabaseManager,
         default_account: str = "master_account",
         update_interval: float = 1.0,
-        max_retries: int = 10
+        max_retries: int = 10,
+        performance_snapshot_interval: float = 60.0,
+        performance_retention_days: int = 0
     ):
         """
         Initialize ExecutorService.
@@ -156,12 +173,18 @@ class ExecutorService:
             default_account: Default account to use
             update_interval: Executor update interval in seconds
             max_retries: Maximum retries for executor operations
+            performance_snapshot_interval: How often a live executor's performance is
+                written to executor_performance_snapshots, in seconds
+            performance_retention_days: Delete performance snapshots older than this many
+                days; 0 (the default) keeps everything
         """
         self._trading_service = trading_service
         self.db_manager = db_manager
         self.default_account = default_account
         self.update_interval = update_interval
         self.max_retries = max_retries
+        self.performance_snapshot_interval = performance_snapshot_interval
+        self.performance_retention_days = performance_retention_days
 
         # Trading interfaces per account (lazy initialized via TradingService)
         self._trading_interfaces: Dict[str, AccountTradingInterface] = {}
@@ -192,6 +215,11 @@ class ExecutorService:
         # yet. Discovery runs on its own schedule, so retrying at the control loop's 1 Hz
         # would be a query a second against a row that appears about once a minute.
         self._lp_rent_retry_after: Dict[str, float] = {}
+
+        # Performance snapshot cadence, on the control loop's own clock (monotonic, so a
+        # system clock step cannot stall the series or flood it).
+        self._last_snapshot_at: float = 0.0
+        self._last_prune_at: float = 0.0
 
         # Control loop task
         self._control_loop_task: Optional[asyncio.Task] = None
@@ -289,6 +317,288 @@ class ExecutorService:
         except Exception as e:
             logger.error(f"Error cleaning up orphaned executors: {e}", exc_info=True)
 
+    async def restore_persisted_executors(self) -> Dict[str, int]:
+        """Resume every live persistable executor after a hummingbot-api restart.
+
+        Call this AFTER ``start()`` and AFTER the connectors have been initialized
+        and their persisted orders reconciled against the venue
+        (``UnifiedConnectorService.initialize_all_trading_connectors`` +
+        ``reconcile_active_orders`` in main.py's lifespan — that is what makes the
+        order lookups below trustworthy), and BEFORE ``cleanup_orphaned_executors()``:
+        anything this method does not restore is left with its DB row untouched, so
+        cleanup_orphaned_executors() rewrites it to TERMINATED/SYSTEM_CLEANUP exactly
+        as it already does today — the watcher's existing reattach-orphan /
+        halt-on-orphaned-spot-orders fallback then applies with ZERO changes to the
+        watcher. This method never guesses: any executor whose orders cannot be
+        verified, any unparseable snapshot, or any executor_type that has not opted
+        in (no get_persistable_state/restore_from_persisted_state methods) is simply
+        skipped, loudly logged, and left for that fallback.
+        """
+        summary = {"restored": 0, "skipped_no_state": 0, "skipped_unsupported_type": 0, "failed": 0}
+        if not self.db_manager:
+            return summary
+
+        try:
+            async with self.db_manager.get_session_context() as session:
+                repo = ExecutorRepository(session)
+                records = await repo.get_active_executors()
+        except Exception as e:
+            logger.error(f"restore_persisted_executors: could not read executors table: {e}", exc_info=True)
+            return summary
+
+        for record in records:
+            executor_id = record.executor_id
+            if executor_id in self._active_executors:
+                continue
+
+            registry_entry = self.EXECUTOR_REGISTRY.get(record.executor_type)
+            if registry_entry is None:
+                summary["skipped_unsupported_type"] += 1
+                continue
+            executor_class, config_class = registry_entry
+            if not (hasattr(executor_class, "restore_from_persisted_state")
+                    and hasattr(executor_class, "get_persistable_state")):
+                # Not an opt-in type (e.g. plain dca_executor, grid_executor, ...): leave
+                # it for cleanup_orphaned_executors, exactly as before this change existed.
+                summary["skipped_unsupported_type"] += 1
+                continue
+
+            if not record.live_state:
+                logger.warning(
+                    f"restore_persisted_executors: {executor_id} ({record.executor_type}, "
+                    f"{record.account_name}/{record.connector_name}/{record.trading_pair}) has no "
+                    "live_state snapshot (likely restarted before its first control-loop tick) — "
+                    "leaving for cleanup_orphaned_executors / the watcher's orphan fallback."
+                )
+                summary["skipped_no_state"] += 1
+                continue
+
+            try:
+                state = json.loads(record.live_state)
+                config_dict = json.loads(record.config) if record.config else {}
+            except (json.JSONDecodeError, TypeError) as e:
+                logger.error(f"restore_persisted_executors: {executor_id} live_state/config unparseable: {e}")
+                summary["failed"] += 1
+                continue
+
+            try:
+                restored = await self._restore_one_executor(
+                    record=record,
+                    executor_class=executor_class,
+                    config_class=config_class,
+                    config_dict=config_dict,
+                    state=state,
+                )
+            except Exception as e:
+                logger.error(
+                    f"restore_persisted_executors: failed to restore {executor_id} "
+                    f"({record.account_name}/{record.connector_name}/{record.trading_pair}): {e}",
+                    exc_info=True,
+                )
+                restored = False
+
+            summary["restored" if restored else "failed"] += 1
+
+        logger.info(f"restore_persisted_executors: {summary}")
+        return summary
+
+    async def _resolve_restored_order(
+        self,
+        connector: Optional[Any],
+        order_id: str,
+        persisted_order_json: Optional[Dict[str, Any]],
+    ) -> Optional[InFlightOrder]:
+        """Fail-closed resolution of one persisted order's live state. Never guesses.
+
+        Trust order, each step strictly more stale than the last:
+          1. The connector's own order tracker — by the time this runs, main.py's
+             lifespan has already called ``reconcile_active_orders()``, which asked
+             the exchange for every persisted order's real status, so a hit here is
+             venue-verified, not just "whatever we last saw".
+          2. This API's own order ledger (``OrderRepository``) — accepted ONLY if it
+             already reports a terminal status (FILLED/CANCELLED/FAILED). Never used
+             to call an order "still open": that table's fill accounting is
+             known-unreliable for some connectors (see the hummingbot-api-operations
+             skill's DATA INTEGRITY section), so trusting it for an open order would
+             be exactly the kind of guess this method exists to refuse.
+          3. This executor's own last persisted InFlightOrder snapshot — last resort,
+             and again ONLY if that snapshot already encodes a terminal state.
+
+        Returns None when nothing confirms the order's fate; the caller then aborts
+        restoring the whole executor rather than resume on a guess.
+        """
+        if connector is not None:
+            tracker = getattr(connector, "_order_tracker", None)
+            if tracker is not None:
+                live = tracker.fetch_order(client_order_id=order_id)
+                if live is not None:
+                    return live
+                if hasattr(tracker, "fetch_cached_order"):
+                    cached = tracker.fetch_cached_order(order_id)
+                    if cached is not None:
+                        return cached
+                if hasattr(tracker, "fetch_lost_order"):
+                    lost = tracker.fetch_lost_order(client_order_id=order_id)
+                    if lost is not None:
+                        return lost
+
+        terminal_map = {
+            "FILLED": OrderState.FILLED,
+            "CANCELLED": OrderState.CANCELED,
+            "FAILED": OrderState.FAILED,
+        }
+        if self.db_manager:
+            try:
+                async with self.db_manager.get_session_context() as session:
+                    db_order = await OrderRepository(session).get_order_by_client_id(order_id)
+                if db_order is not None and db_order.status in terminal_map:
+                    order_type = (
+                        OrderType[db_order.order_type] if db_order.order_type in OrderType.__members__
+                        else OrderType.LIMIT
+                    )
+                    trade_type = (
+                        TradeType[db_order.trade_type] if db_order.trade_type in TradeType.__members__
+                        else TradeType.BUY
+                    )
+                    in_flight = InFlightOrder(
+                        client_order_id=order_id,
+                        trading_pair=db_order.trading_pair,
+                        order_type=order_type,
+                        trade_type=trade_type,
+                        amount=Decimal(str(db_order.amount)),
+                        creation_timestamp=(
+                            db_order.created_at.timestamp() if db_order.created_at else time.time()
+                        ),
+                        price=Decimal(str(db_order.price)) if db_order.price is not None else None,
+                        exchange_order_id=db_order.exchange_order_id,
+                        initial_state=terminal_map[db_order.status],
+                    )
+                    if db_order.filled_amount:
+                        in_flight.executed_amount_base = Decimal(str(db_order.filled_amount))
+                    return in_flight
+            except Exception as e:
+                logger.warning(f"restore: order ledger lookup failed for {order_id}: {e}")
+
+        if persisted_order_json is not None:
+            try:
+                snapshot = InFlightOrder.from_json(persisted_order_json)
+                if snapshot.is_done:
+                    return snapshot
+            except Exception as e:
+                logger.warning(f"restore: could not parse persisted snapshot for {order_id}: {e}")
+
+        return None
+
+    async def _restore_one_executor(
+        self,
+        record: Any,
+        executor_class: Type[ExecutorBase],
+        config_class: Type[ExecutorConfigBase],
+        config_dict: Dict[str, Any],
+        state: Dict[str, Any],
+    ) -> bool:
+        """Rebuild and register one executor from its DB row. Returns True on success.
+
+        Never partially registers an executor: either every tracked order resolves
+        and the executor is fully reconstructed + started, or nothing changes and
+        the caller's fallback (cleanup_orphaned_executors -> watcher orphan path)
+        applies.
+        """
+        executor_id = record.executor_id
+        account_name = record.account_name
+        connector_name = record.connector_name
+        trading_pair = record.trading_pair
+
+        config_dict = dict(config_dict)
+        config_dict.setdefault("id", executor_id)
+        try:
+            typed_config = config_class(**config_dict)
+        except Exception as e:
+            logger.error(f"restore: {executor_id} config no longer validates: {e}")
+            return False
+
+        trading_interface = self._get_trading_interface(account_name)
+        await self._prepare_market(account_name, connector_name, trading_pair)
+        connector = trading_interface.connectors.get(connector_name)
+        if connector is None:
+            logger.error(
+                f"restore: {executor_id} connector {account_name}/{connector_name} "
+                "could not be prepared — aborting restore for this executor."
+            )
+            return False
+
+        order_entries = (
+            list(state.get("open_orders") or [])
+            + list(state.get("close_orders") or [])
+            + list(state.get("failed_orders") or [])
+        )
+        resolved: Dict[str, InFlightOrder] = {}
+        for entry in order_entries:
+            order_id = entry.get("order_id")
+            if not order_id:
+                continue
+            resolved_order = await self._resolve_restored_order(
+                connector=connector,
+                order_id=order_id,
+                persisted_order_json=entry.get("order_json"),
+            )
+            if resolved_order is None:
+                logger.error(
+                    f"restore: {executor_id} order {order_id} could not be verified against "
+                    "the venue, the order ledger, or its own last snapshot — aborting restore "
+                    "for this whole executor (leaving it for the orphan-cleanup fallback). "
+                    "This is a fail-closed refusal to guess, not a crash."
+                )
+                return False
+            resolved[order_id] = resolved_order
+
+        try:
+            executor = executor_class(
+                strategy=trading_interface,
+                config=typed_config,
+                update_interval=self.update_interval,
+                max_retries=self.max_retries,
+            )
+        except Exception as e:
+            logger.error(f"restore: {executor_id} failed to instantiate: {e}")
+            return False
+
+        try:
+            executor.restore_from_persisted_state(state, resolved)
+        except Exception as e:
+            logger.error(f"restore: {executor_id} restore_from_persisted_state failed: {e}", exc_info=True)
+            return False
+
+        metadata = {
+            "account_name": account_name,
+            "connector_name": connector_name,
+            "trading_pair": trading_pair,
+            "executor_type": record.executor_type,
+            "controller_id": record.controller_id or "main",
+            "created_at": record.created_at or datetime.now(timezone.utc),
+            "config": config_dict,
+        }
+        self._active_executors[executor_id] = executor
+        self._executor_metadata[executor_id] = metadata
+
+        token = current_executor_id.set(executor_id)
+        try:
+            executor.start()
+        finally:
+            current_executor_id.reset(token)
+
+        if executor.is_closed:
+            # e.g. validate_sufficient_balance closed it on its very first tick — handle
+            # exactly like a freshly created executor that terminates immediately.
+            await self._handle_executor_completion(executor_id)
+
+        logger.info(
+            f"restore: resumed {record.executor_type} {executor_id} "
+            f"({account_name}/{connector_name}/{trading_pair}) status={executor.status.name} "
+            f"with {len(resolved)} order(s) re-tracked"
+        )
+        return True
+
     async def stop(self):
         """Stop the executor service and all active executors."""
         self._is_running = False
@@ -349,6 +659,28 @@ class ExecutorService:
                 # Handle completed executors
                 for executor_id in completed_ids:
                     await self._handle_executor_completion(executor_id)
+
+                now = time.monotonic()
+                # Performance snapshots, after completion handling so a just-closed
+                # executor is already out of _active_executors and gets only its terminal
+                # row, not a duplicate periodic one. This is not a separate task on
+                # purpose: the loop already ticks at 1 Hz and already awaits the database
+                # inside the tick (see _record_lp_position_rent), so the cadence is one
+                # guard rather than another thing to schedule and shut down.
+                if now - self._last_snapshot_at >= self.performance_snapshot_interval:
+                    self._last_snapshot_at = now
+                    await self._dump_executor_performance()
+                    if (
+                        self.performance_retention_days > 0
+                        and now - self._last_prune_at >= self.PERFORMANCE_PRUNE_INTERVAL_SECONDS
+                    ):
+                        self._last_prune_at = now
+                        await self._prune_performance_snapshots()
+
+                # Persist a fresh live-state snapshot for every still-running executor
+                # that opted in (get_persistable_state) — see _persist_live_states for why
+                # this runs every tick rather than being throttled.
+                await self._persist_live_states()
 
             except Exception as e:
                 logger.error(f"Error in executor control loop: {e}", exc_info=True)
@@ -550,6 +882,218 @@ class ExecutorService:
             )
         except Exception as e:
             logger.error(f"Error recording executor swap {transaction_hash}: {e}", exc_info=True)
+
+    # ========================================
+    # Performance Snapshots
+    # ========================================
+
+    def _build_snapshot_row(
+        self,
+        executor_id: str,
+        executor: ExecutorBase,
+        *,
+        is_terminal: bool,
+        metrics: Optional[Dict[str, Any]] = None,
+        status: Optional[str] = None,
+        close_type: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """One executor_performance_snapshots row, from the two sources _format_executor_info reads.
+
+        `metrics`, `status` and `close_type` let the terminal row reuse the figures
+        _persist_executor_completed already computed rather than reading executor_info a
+        second time -- the read that can raise and get silently substituted with zeros.
+
+        Returns None when the metrics cannot be read at all: a row of fabricated zeros in
+        the middle of a series is worse than a gap, because a reader cannot tell it from
+        an executor that genuinely made nothing.
+        """
+        metadata = self._executor_metadata.get(executor_id, {})
+
+        if metrics is None:
+            try:
+                info = executor.executor_info
+                metrics = {
+                    "net_pnl_quote": info.net_pnl_quote,
+                    "net_pnl_pct": info.net_pnl_pct,
+                    "cum_fees_quote": info.cum_fees_quote,
+                    "filled_amount_quote": info.filled_amount_quote,
+                }
+            except Exception as e:
+                logger.debug(f"Could not read executor_info for {executor_id} while snapshotting: {e}")
+                return None
+
+        if status is None:
+            try:
+                status = executor.status.name
+            except Exception as e:
+                logger.debug(f"Could not read status for {executor_id} while snapshotting: {e}")
+                return None
+
+        return {
+            "executor_id": executor_id,
+            "executor_type": metadata.get("executor_type") or "unknown",
+            "account_name": metadata.get("account_name") or self.default_account,
+            "connector_name": metadata.get("connector_name") or "",
+            "trading_pair": metadata.get("trading_pair") or "",
+            "controller_id": metadata.get("controller_id", "main"),
+            "status": status,
+            "close_type": close_type,
+            "is_terminal": is_terminal,
+            **metrics,
+        }
+
+    async def _dump_executor_performance(self):
+        """Write one snapshot row per live executor.
+
+        Only live executors are sampled because _active_executors is, by construction,
+        the only place a running executor's performance exists -- its database row still
+        carries the creation-time zeros until it completes. A closed executor is not
+        missing from here: it got its terminal row at completion.
+
+        Never lets a database failure out: this shares the control loop's tick, and a
+        dropped snapshot must not stop executors from being updated.
+        """
+        if not self.db_manager or not self._active_executors:
+            return
+
+        snapshot_timestamp = datetime.now(timezone.utc)
+        rows = []
+        for executor_id, executor in list(self._active_executors.items()):
+            row = self._build_snapshot_row(executor_id, executor, is_terminal=False)
+            if row is not None:
+                row["snapshot_timestamp"] = snapshot_timestamp
+                rows.append(row)
+
+        if not rows:
+            return
+
+        try:
+            async with self.db_manager.get_session_context() as session:
+                await ExecutorPerformanceRepository(session).save_snapshots(rows)
+            logger.debug(f"Dumped {len(rows)} executor performance snapshots")
+        except Exception as e:
+            logger.error(f"Error saving executor performance snapshots: {e}", exc_info=True)
+
+    async def _prune_performance_snapshots(self):
+        """Delete snapshots older than the configured retention, from both snapshot tables.
+
+        Gated on performance_retention_days > 0 by the caller: the default keeps
+        everything, so an upgrade never starts deleting an operator's history.
+        """
+        if not self.db_manager or self.performance_retention_days <= 0:
+            return
+
+        cutoff = datetime.now(timezone.utc) - timedelta(days=self.performance_retention_days)
+        try:
+            async with self.db_manager.get_session_context() as session:
+                executor_rows, controller_rows = await ExecutorPerformanceRepository(
+                    session
+                ).prune_older_than(cutoff)
+            if executor_rows or controller_rows:
+                logger.info(
+                    f"Pruned performance snapshots older than {cutoff.isoformat()}: "
+                    f"{executor_rows} executor, {controller_rows} controller"
+                )
+        except Exception as e:
+            logger.error(f"Error pruning performance snapshots: {e}", exc_info=True)
+
+    async def get_executor_performance_history(
+        self,
+        executor_id: Optional[str] = None,
+        executor_type: Optional[str] = None,
+        controller_id: Optional[str] = None,
+        account_name: Optional[str] = None,
+        connector_name: Optional[str] = None,
+        trading_pair: Optional[str] = None,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+        start_time: Optional[datetime] = None,
+        end_time: Optional[datetime] = None,
+        interval: str = "5m"
+    ):
+        """Read an executor snapshot series. Mirrors BotsOrchestrator.get_controller_performance_history."""
+        async with self.db_manager.get_session_context() as session:
+            repo = ExecutorPerformanceRepository(
+                session, grain_minutes=self.performance_snapshot_interval / 60.0
+            )
+            return await repo.get_performance_history(
+                executor_id=executor_id,
+                executor_type=executor_type,
+                controller_id=controller_id,
+                account_name=account_name,
+                connector_name=connector_name,
+                trading_pair=trading_pair,
+                limit=limit,
+                cursor=cursor,
+                start_time=start_time,
+                end_time=end_time,
+                interval=interval,
+            )
+
+    async def get_latest_executor_performance(
+        self,
+        executor_id: Optional[str] = None,
+        executor_type: Optional[str] = None,
+        controller_id: Optional[str] = None,
+        account_name: Optional[str] = None,
+        connector_name: Optional[str] = None,
+        trading_pair: Optional[str] = None,
+        limit: Optional[int] = None,
+    ):
+        """The last snapshot of each matching executor. Mirrors
+        BotsOrchestrator.get_latest_controller_performance."""
+        async with self.db_manager.get_session_context() as session:
+            repo = ExecutorPerformanceRepository(
+                session, grain_minutes=self.performance_snapshot_interval / 60.0
+            )
+            return await repo.get_latest(
+                executor_id=executor_id,
+                executor_type=executor_type,
+                controller_id=controller_id,
+                account_name=account_name,
+                connector_name=connector_name,
+                trading_pair=trading_pair,
+                limit=limit,
+            )
+
+    async def _persist_live_states(self) -> None:
+        """Snapshot every persistable executor's internal state to the DB, every tick.
+
+        Deliberately generic: any executor class exposing get_persistable_state()
+        (today: MartingaleDCAExecutor, perp and spot, every mode) gets snapshotted —
+        no type-string or coin-specific branching. Runs at the same 1 Hz cadence as
+        the rest of the control loop rather than being throttled, because the
+        snapshot IS the recovery point: a longer gap just means more could have
+        changed (fills, a TP re-price) between the last snapshot and a restart. The
+        write is a single targeted UPDATE per executor (ExecutorRepository.
+        update_live_state), so this adds one extra cheap write per bot per tick, not
+        a table scan.
+        """
+        if not self.db_manager:
+            return
+        persistable = [
+            (executor_id, executor)
+            for executor_id, executor in list(self._active_executors.items())
+            if hasattr(executor, "get_persistable_state")
+        ]
+        if not persistable:
+            return
+        try:
+            async with self.db_manager.get_session_context() as session:
+                repo = ExecutorRepository(session)
+                for executor_id, executor in persistable:
+                    try:
+                        state = executor.get_persistable_state()
+                        live_state_json = json.dumps(state, default=_json_default)
+                    except Exception as e:
+                        logger.error(f"Could not build persistable state for {executor_id}: {e}", exc_info=True)
+                        continue
+                    try:
+                        await repo.update_live_state(executor_id, live_state_json)
+                    except Exception as e:
+                        logger.error(f"Could not persist live state for {executor_id}: {e}")
+        except Exception as e:
+            logger.error(f"Error persisting executor live states: {e}", exc_info=True)
 
     def _get_trading_interface(self, account_name: str) -> AccountTradingInterface:
         """Get or create an AccountTradingInterface for the account."""
@@ -1258,8 +1802,6 @@ class ExecutorService:
         Returns:
             Dictionary with performance metrics ready for PerformanceReportResponse.
         """
-        import math
-
         report: Dict[str, Any] = {
             "controller_id": controller_id,
             "total_executors": 0,
@@ -1277,31 +1819,33 @@ class ExecutorService:
         }
 
         if self.db_manager:
-            try:
-                async with self.db_manager.get_session_context() as session:
-                    repo = ExecutorRepository(session)
-                    db_data = await repo.get_performance_report(controller_id=controller_id)
+            # No try/except here on purpose: a database outage used to be swallowed and
+            # reported as the zeroed report below, making it indistinguishable from
+            # "no executors yet" to every consumer -- the route answered 200 with zeroes
+            # and the /ws/executors performance channel pushed a confident row of them.
+            # The failure now propagates: the route turns it into a 500 and the push loop
+            # sends an error frame. The zeroed report is left to mean an empty dataset.
+            async with self.db_manager.get_session_context() as session:
+                repo = ExecutorRepository(session)
+                db_data = await repo.get_performance_report(controller_id=controller_id)
 
-                report["total_executors"] = db_data["total_executors"]
-                report["by_status"] = db_data["status_counts"]
-                report["pnl_total_quote"] = db_data["pnl_total_quote"]
-                report["pnl_pct_avg"] = db_data["pnl_pct_avg"]
-                report["fees_total_quote"] = db_data["fees_total_quote"]
-                report["volume_total_quote"] = db_data["volume_total_quote"]
-                report["win_rate"] = db_data["win_rate"]
-                report["by_type"] = db_data["by_type"]
+            report["total_executors"] = db_data["total_executors"]
+            report["by_status"] = db_data["status_counts"]
+            report["pnl_total_quote"] = db_data["pnl_total_quote"]
+            report["pnl_pct_avg"] = db_data["pnl_pct_avg"]
+            report["fees_total_quote"] = db_data["fees_total_quote"]
+            report["volume_total_quote"] = db_data["volume_total_quote"]
+            report["win_rate"] = db_data["win_rate"]
+            report["by_type"] = db_data["by_type"]
 
-                # Sharpe ratio: mean(pnl) / std(pnl), requires >= 2 values
-                pnl_values = db_data.get("pnl_values", [])
-                if len(pnl_values) >= 2:
-                    mean_pnl = sum(pnl_values) / len(pnl_values)
-                    variance = sum((v - mean_pnl) ** 2 for v in pnl_values) / (len(pnl_values) - 1)
-                    std_pnl = math.sqrt(variance)
-                    if std_pnl > 0:
-                        report["sharpe_ratio"] = round(mean_pnl / std_pnl, 4)
-
-            except Exception as e:
-                logger.error(f"Error generating performance report: {e}", exc_info=True)
+            # Sharpe ratio: mean(pnl) / std(pnl). The repository returns the sample
+            # standard deviation as an aggregate -- None below 2 completed executors --
+            # so this never depends on the number of rows in the table.
+            pnl_std = db_data["pnl_std"]
+            completed_count = db_data["completed_count"]
+            if pnl_std:  # None below 2 executors, 0.0 when every PnL is identical
+                mean_pnl = db_data["pnl_total_quote"] / completed_count
+                report["sharpe_ratio"] = round(mean_pnl / pnl_std, 4)
 
         # --- Unrealized PnL from active executors ---
         unrealized_pnl = 0.0
@@ -1390,6 +1934,14 @@ class ExecutorService:
 
             logger.debug(f"Persisted executor {executor_id} creation to database")
 
+        except IntegrityError:
+            # The executor closed before this INSERT landed and its completion already
+            # wrote the row (see upsert_executor_completion). That row carries the final
+            # state; re-inserting a RUNNING one is exactly what must not happen.
+            logger.debug(
+                f"Executor {executor_id} row already written by its completion; "
+                f"skipping the creation insert"
+            )
         except Exception as e:
             logger.error(f"Error persisting executor creation: {e}")
 
@@ -1410,12 +1962,18 @@ class ExecutorService:
                 net_pnl_pct = executor_info.net_pnl_pct
                 cum_fees_quote = executor_info.cum_fees_quote
                 filled_amount_quote = executor_info.filled_amount_quote
+                metrics_are_measured = True
             except Exception as e:
                 logger.debug(f"Error accessing executor_info for persistence: {e}")
                 net_pnl_quote = Decimal("0")
                 net_pnl_pct = Decimal("0")
                 cum_fees_quote = Decimal("0")
                 filled_amount_quote = Decimal("0")
+                # The record still takes these zeros, as it always has. The snapshot
+                # series does not: a terminal row is what a reader takes for the
+                # executor's final value, and a fabricated zero there is indistinguishable
+                # from an executor that genuinely made nothing.
+                metrics_are_measured = False
 
             # Get custom_info directly from executor to avoid Pydantic serialization issues
             # with TrackedOrder and other complex types
@@ -1476,8 +2034,19 @@ class ExecutorService:
             async with self.db_manager.get_session_context() as session:
                 repo = ExecutorRepository(session)
 
-                await repo.update_executor(
+                # Upsert, not update: an executor that closes in milliseconds can reach
+                # here before _persist_executor_created's INSERT has landed (or after it
+                # failed outright), and a plain select-then-update would silently drop
+                # this final state, leaving a phantom RUNNING executor forever.
+                record, repaired = await repo.upsert_executor_completion(
                     executor_id=executor_id,
+                    executor_type=executor_type,
+                    account_name=metadata.get("account_name"),
+                    connector_name=metadata.get("connector_name"),
+                    trading_pair=metadata.get("trading_pair"),
+                    controller_id=metadata.get("controller_id", "main"),
+                    config=json.dumps(metadata.get("config", {}), default=_json_default),
+                    created_at=metadata.get("created_at"),
                     status=status_name,
                     close_type=close_type,
                     net_pnl_quote=net_pnl_quote,
@@ -1488,7 +2057,54 @@ class ExecutorService:
                     error_log=error_log_json
                 )
 
-            logger.debug(f"Persisted executor {executor_id} completion to database")
+                # The terminal row, in the same transaction as the record update so the
+                # two never disagree. It is what makes a closed executor's series
+                # answerable from executor_performance_snapshots alone -- no join, and no
+                # "and then append the final value" rule for every future reader.
+                #
+                # Behind a SAVEPOINT, because the direction of the coupling matters: the
+                # record update is the accounting and the snapshot is a point on a chart,
+                # so a failing snapshot must roll back only itself. Without it a bad
+                # INSERT here would abort the transaction and lose the completion, which
+                # is the failure 60041a8 went to some trouble to make impossible.
+                if record is not None and metrics_are_measured:
+                    terminal_row = self._build_snapshot_row(
+                        executor_id,
+                        executor,
+                        is_terminal=True,
+                        metrics={
+                            "net_pnl_quote": net_pnl_quote,
+                            "net_pnl_pct": net_pnl_pct,
+                            "cum_fees_quote": cum_fees_quote,
+                            "filled_amount_quote": filled_amount_quote,
+                        },
+                        status=status_name,
+                        close_type=close_type,
+                    )
+                    if terminal_row is not None:
+                        try:
+                            async with session.begin_nested():
+                                await ExecutorPerformanceRepository(session).save_snapshots(
+                                    [terminal_row]
+                                )
+                        except Exception as e:
+                            logger.error(
+                                f"Could not write the terminal performance snapshot for "
+                                f"{executor_id}; its series ends at the last periodic row: {e}"
+                            )
+
+            if record is None:
+                logger.error(
+                    f"Could not persist completion for executor {executor_id}: no row to "
+                    f"update and the repair insert did not take"
+                )
+            elif repaired:
+                logger.warning(
+                    f"Executor {executor_id} completed before its creation row existed; "
+                    f"inserted the record from its final state"
+                )
+            else:
+                logger.debug(f"Persisted executor {executor_id} completion to database")
 
         except Exception as e:
             logger.error(f"Error persisting executor completion: {e}")

@@ -15,7 +15,7 @@ from hummingbot.client.config import config_helpers
 # Load environment variables early
 load_dotenv()
 
-VERSION = "1.0.1"
+from version import VERSION  # noqa: E402  (kept in its own module so routers can read it)
 
 # Monkey patch save_to_yml to prevent writes to library directory
 
@@ -30,11 +30,10 @@ def patched_save_to_yml(yml_path, cm):
 
 config_helpers.save_to_yml = patched_save_to_yml
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status  # noqa: E402
+from fastapi import Depends, FastAPI, HTTPException, status  # noqa: E402
 from fastapi.exceptions import RequestValidationError  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.middleware.gzip import GZipMiddleware  # noqa: E402
-from fastapi.responses import JSONResponse  # noqa: E402
 from fastapi.security import HTTPBasic, HTTPBasicCredentials  # noqa: E402
 from hummingbot.client.config.client_config_map import GatewayConfigMap  # noqa: E402
 from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger  # noqa: E402
@@ -47,6 +46,7 @@ from routers import (  # noqa: E402
     archived_bots,
     backtesting,
     bot_orchestration,
+    bot_rate_oracle,
     connectors,
     controllers,
     docker,
@@ -56,6 +56,7 @@ from routers import (  # noqa: E402
     gateway_clmm,
     gateway_swap,
     market_data,
+    performance,
     portfolio,
     scripts,
     storage,
@@ -69,8 +70,12 @@ from services.bots_orchestrator import BotsOrchestrator  # noqa: E402
 from services.docker_service import DockerService  # noqa: E402
 from services.executor_service import ExecutorService  # noqa: E402
 from services.executor_ws_manager import ExecutorWebSocketManager  # noqa: E402
+from services.gateway_amm_service import GatewayAMMService  # noqa: E402
+from services.gateway_clmm_service import GatewayCLMMService  # noqa: E402
 from services.gateway_service import GatewayService  # noqa: E402
+from services.gateway_swap_service import GatewaySwapService  # noqa: E402
 from services.market_data_service import MarketDataService  # noqa: E402
+from services.self_upgrade import SelfUpgradeService  # noqa: E402
 from services.trading_history_service import TradingHistoryService  # noqa: E402
 from services.trading_service import TradingService  # noqa: E402
 from services.unified_connector_service import UnifiedConnectorService  # noqa: E402
@@ -78,6 +83,7 @@ from services.websocket_manager import WebSocketManager  # noqa: E402
 from utils.bot_archiver import BotArchiver  # noqa: E402
 from utils.core_compatibility import require_core_surface  # noqa: E402
 from utils.security import BackendAPISecurity  # noqa: E402
+from utils.validation_errors import validation_exception_handler  # noqa: E402
 
 # Set up logging configuration
 logging.basicConfig(
@@ -102,7 +108,7 @@ async def lifespan(app: FastAPI):
     Lifespan context manager for the FastAPI application.
     Handles startup and shutdown events.
     """
-    # The installed core is unpinned (see environment.yml), so check it carries the
+    # The installed core is unpinned (see pyproject.toml), so check it carries the
     # fields this API reads before anything reads them — the read path substitutes
     # zeros for a missing attribute and logs at DEBUG, which turns a wrong install
     # into silently zeroed accounting rather than a failure.
@@ -211,6 +217,7 @@ async def lifespan(app: FastAPI):
         ticker_update_interval=settings.market_data.ticker_update_interval,
         ticker_max_age=settings.market_data.ticker_max_age,
         ticker_subscription_ttl=settings.market_data.ticker_subscription_ttl,
+        external_price_max_age=settings.market_data.external_price_max_age,
     )
     # Connector trade-volume telemetry resolves rates through the ticker pool instead of the
     # legacy RateOracle singleton.
@@ -239,6 +246,13 @@ async def lifespan(app: FastAPI):
     trading_history_service = TradingHistoryService(db_manager=db_manager)
     logging.info("TradingHistoryService initialized")
 
+    # Gateway CLMM/swap persistence - the /gateway/clmm/* and /gateway/swap* routes
+    # read and write their history through these instead of owning sessions themselves
+    gateway_amm_service = GatewayAMMService(db_manager=db_manager)
+    gateway_clmm_service = GatewayCLMMService(db_manager=db_manager)
+    gateway_swap_service = GatewaySwapService(db_manager=db_manager)
+    logging.info("GatewayCLMMService and GatewaySwapService initialized")
+
     # =========================================================================
     # 4. ExecutorService - depends on TradingService (NO circular dependency)
     # =========================================================================
@@ -248,7 +262,9 @@ async def lifespan(app: FastAPI):
         db_manager=db_manager,
         default_account="master_account",
         update_interval=1.0,
-        max_retries=10
+        max_retries=10,
+        performance_snapshot_interval=settings.performance.executor_snapshot_interval,
+        performance_retention_days=settings.performance.retention_days
     )
     logging.info("ExecutorService initialized")
 
@@ -315,6 +331,18 @@ async def lifespan(app: FastAPI):
     else:
         logging.info("Gateway container not running; status monitor deferred until it is started")
 
+    # An upgrade started by the *previous* API process outlives it: the helper container
+    # that ran `docker compose up` is still on the box with its exit code and logs, and
+    # this process is the new container it created. Collect that record now, before
+    # anything can ask for it, and remove the helper so the next preflight is not blocked
+    # by its own predecessor. Never raises (FEAT-122).
+    self_upgrade_service = SelfUpgradeService(
+        docker_service=docker_service,
+        executor_service=executor_service,
+        bots_orchestrator=bots_orchestrator,
+    )
+    self_upgrade_service.collect_on_boot()
+
     bot_archiver = BotArchiver(
         settings.aws.api_key,
         settings.aws.secret_key,
@@ -340,6 +368,13 @@ async def lifespan(app: FastAPI):
     market_data_service.start()
     await market_data_service.warmup_tickers()
     executor_service.start()
+    # Resume every persisted live martingale executor BEFORE cleanup_orphaned_executors()
+    # runs: anything not restored here is left for that existing sweep to mark
+    # TERMINATED/SYSTEM_CLEANUP, which the watcher's orphan-reattach fallback already
+    # handles — restoring never changes that contract, it just shrinks how often it's
+    # needed. Must run after connector_service.reconcile_active_orders() above, which is
+    # what makes the order-tracker lookups inside restore_persisted_executors trustworthy.
+    await executor_service.restore_persisted_executors()
     await executor_service.cleanup_orphaned_executors()
     await executor_service.recover_positions_from_db()
     accounts_service.start()
@@ -354,6 +389,9 @@ async def lifespan(app: FastAPI):
     app.state.trading_service = trading_service
     app.state.accounts_service = accounts_service
     app.state.trading_history_service = trading_history_service
+    app.state.gateway_amm_service = gateway_amm_service
+    app.state.gateway_clmm_service = gateway_clmm_service
+    app.state.gateway_swap_service = gateway_swap_service
     app.state.executor_service = executor_service
     websocket_manager = WebSocketManager(market_data_service)
     app.state.websocket_manager = websocket_manager
@@ -361,6 +399,7 @@ async def lifespan(app: FastAPI):
     app.state.backtesting_service = backtesting_service
     app.state.bots_orchestrator = bots_orchestrator
     app.state.docker_service = docker_service
+    app.state.self_upgrade_service = self_upgrade_service
     app.state.gateway_service = gateway_service
     app.state.bot_archiver = bot_archiver
 
@@ -418,28 +457,7 @@ app.add_middleware(
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
-@app.exception_handler(RequestValidationError)
-async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    """
-    Custom handler for validation errors to log detailed error messages.
-    """
-    # Build a readable error message from validation errors
-    error_messages = []
-    for error in exc.errors():
-        loc = " -> ".join(str(part) for part in error.get("loc", []))
-        msg = error.get("msg", "Validation error")
-        error_messages.append(f"{loc}: {msg}")
-
-    # Log the validation error with details
-    logging.warning(
-        f"Validation error on {request.method} {request.url.path}: {'; '.join(error_messages)}"
-    )
-
-    # Return standard FastAPI validation error response
-    return JSONResponse(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-        content={"detail": exc.errors()},
-    )
+app.add_exception_handler(RequestValidationError, validation_exception_handler)
 
 logfire.configure(send_to_logfire="if-token-present", environment=settings.app.logfire_environment,
                   service_name="hummingbot-api")
@@ -484,6 +502,8 @@ app.include_router(bot_orchestration.router, dependencies=[Depends(auth_user)])
 app.include_router(controllers.router, dependencies=[Depends(auth_user)])
 app.include_router(scripts.router, dependencies=[Depends(auth_user)])
 app.include_router(market_data.router, dependencies=[Depends(auth_user)])
+app.include_router(bot_rate_oracle.router, dependencies=[Depends(auth_user)])
+app.include_router(performance.router, dependencies=[Depends(auth_user)])
 app.include_router(backtesting.router, dependencies=[Depends(auth_user)])
 app.include_router(archived_bots.router, dependencies=[Depends(auth_user)])
 app.include_router(storage.router, dependencies=[Depends(auth_user)])

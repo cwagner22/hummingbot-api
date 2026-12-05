@@ -1,15 +1,21 @@
+import hashlib
+import json
 import logging
 import math
 import time
+from datetime import datetime
 from decimal import Decimal
-from typing import Dict, List, Optional
+from typing import Dict, Optional, Tuple
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, TradeType
 from pydantic import BaseModel
 from starlette import status
+from starlette.responses import JSONResponse
 
-from deps import get_accounts_service, get_connector_service, get_trading_history_service
+from database import AsyncDatabaseManager
+from database.repositories import IdempotencyRepository
+from deps import get_accounts_service, get_connector_service, get_database_manager, get_trading_history_service
 from models import (
     ActiveOrderFilterRequest,
     FundingPaymentFilterRequest,
@@ -24,32 +30,33 @@ from models.accounts import LeverageRequest, PositionModeRequest
 from models.pagination import paginate_by_cursor
 from services.accounts_service import AccountsService
 from services.trading_history_service import TradingHistoryService
+from services.unified_connector_service import UnifiedConnectorService
 
 # Create module-specific logger
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["Trading"], prefix="/trading")
 
+# The route name a claim is stored under (database/models.py:RequestIdempotency.route). Just a
+# label for the row; nothing parses it back.
+_IDEMPOTENCY_ROUTE = "POST /trading/orders"
+# Not a promise the placement finishes by then -- just a sane backoff for a client that gets a
+# 409 because this key's original request is still in flight.
+_IDEMPOTENCY_RETRY_AFTER_SECONDS = "5"
 
-# Trade Execution
-@router.post("/orders", response_model=TradeResponse, status_code=status.HTTP_201_CREATED)
-async def place_trade(
-    trade_request: TradeRequest,
-    accounts_service: AccountsService = Depends(get_accounts_service),
-):
+
+def _idempotency_request_hash(trade_request: TradeRequest) -> str:
+    """A hash over the exact request body, so a key reused for a different request is caught.
+
+    `model_dump(mode="json")` enumerates a TradeRequest's fixed field set in a fixed order, so
+    two calls with identical field values always hash the same.
     """
-    Place a buy or sell order using a specific account and connector.
+    canonical = json.dumps(trade_request.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
-    Args:
-        trade_request: Trading request with account, connector, trading pair, type, amount, etc.
-        accounts_service: Injected accounts service
 
-    Returns:
-        TradeResponse with order ID and trading details
-
-    Raises:
-        HTTPException: 400 for invalid parameters, 404 for account/connector not found, 500 for trade execution errors
-    """
+async def _place_trade(trade_request: TradeRequest, accounts_service: AccountsService) -> TradeResponse:
+    """The pure placement call: the connector call plus its response shape, no idempotency concern."""
     try:
         # Convert string names to enum instances
         trade_type_enum = TradeType[trade_request.trade_type]
@@ -83,6 +90,81 @@ async def place_trade(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Unexpected error placing trade: {str(e)}")
+
+
+# Trade Execution
+@router.post("/orders", response_model=TradeResponse, status_code=status.HTTP_201_CREATED)
+async def place_trade(
+    trade_request: TradeRequest,
+    accounts_service: AccountsService = Depends(get_accounts_service),
+    db_manager: AsyncDatabaseManager = Depends(get_database_manager),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
+    """
+    Place a buy or sell order using a specific account and connector.
+
+    Pass an `Idempotency-Key` header to make a retried request safe: a repeat with the same key
+    and the same body replays the original response (with an `Idempotency-Replayed: true`
+    response header) instead of placing a second order. The header is optional -- without it,
+    this route behaves exactly as if it did not exist.
+
+    Args:
+        trade_request: Trading request with account, connector, trading pair, type, amount, etc.
+        accounts_service: Injected accounts service
+        db_manager: Injected database manager, used only when an Idempotency-Key is given
+        idempotency_key: Optional `Idempotency-Key` request header
+
+    Returns:
+        TradeResponse with order ID and trading details
+
+    Raises:
+        HTTPException: 400 for invalid parameters, 404 for account/connector not found, 409 if
+            this key's original request is still being placed, 422 if this key was already used
+            for a different request body, 500 for trade execution errors
+    """
+    if idempotency_key is None:
+        return await _place_trade(trade_request, accounts_service)
+
+    request_hash = _idempotency_request_hash(trade_request)
+    async with db_manager.get_session_context() as session:
+        owned, existing = await IdempotencyRepository(session).claim(
+            idempotency_key, _IDEMPOTENCY_ROUTE, request_hash
+        )
+
+    if not owned:
+        if existing.request_hash != request_hash:
+            raise HTTPException(
+                status_code=422,
+                detail="Idempotency-Key was already used for a request with a different body",
+            )
+        if existing.state == "IN_FLIGHT":
+            raise HTTPException(
+                status_code=409,
+                detail="A request with this Idempotency-Key is still being placed; retry",
+                headers={"Retry-After": _IDEMPOTENCY_RETRY_AFTER_SECONDS},
+            )
+        # COMPLETED or FAILED: replay the stored response verbatim rather than placing again.
+        return JSONResponse(
+            content=json.loads(existing.response_body),
+            status_code=existing.response_status,
+            headers={"Idempotency-Replayed": "true"},
+        )
+
+    try:
+        trade_response = await _place_trade(trade_request, accounts_service)
+    except HTTPException as exc:
+        async with db_manager.get_session_context() as session:
+            await IdempotencyRepository(session).fail(
+                idempotency_key, exc.status_code, json.dumps({"detail": exc.detail})
+            )
+        raise
+
+    # Stored and returned from the same serialized text, so a later replay of this exact
+    # response is byte-identical to this one.
+    success_body = trade_response.model_dump_json()
+    async with db_manager.get_session_context() as session:
+        await IdempotencyRepository(session).complete(idempotency_key, status.HTTP_201_CREATED, success_body)
+    return JSONResponse(content=json.loads(success_body), status_code=status.HTTP_201_CREATED)
 
 
 @router.post("/{account_name}/{connector_name}/orders/{client_order_id}/cancel")
@@ -123,7 +205,7 @@ async def cancel_order(
 async def get_positions(
     filter_request: PositionFilterRequest,
     accounts_service: AccountsService = Depends(get_accounts_service),
-    connector_service = Depends(get_connector_service)
+    connector_service: UnifiedConnectorService = Depends(get_connector_service)
 ):
     """
     Get current positions across all or filtered perpetual connectors.
@@ -237,8 +319,6 @@ async def get_positions(
                             all_positions.extend(positions)
                         except Exception as e:
                             # Log error but continue with other connectors
-                            import logging
-
                             logger.warning(f"Failed to get positions for {account_name}/{connector_name}: {e}")
 
         # Sort by cursor_id and apply cursor-based pagination
@@ -252,7 +332,7 @@ async def get_positions(
 @router.post("/orders/active", response_model=PaginatedResponse)
 async def get_active_orders(
     filter_request: ActiveOrderFilterRequest,
-    connector_service = Depends(get_connector_service)
+    connector_service: UnifiedConnectorService = Depends(get_connector_service)
 ):
     """
     Get active (in-flight) orders across all or filtered accounts and connectors.
@@ -304,8 +384,6 @@ async def get_active_orders(
 
                         except Exception as e:
                             # Log error but continue with other connectors
-                            import logging
-
                             logger.warning(f"Failed to get active orders for {account_name}/{connector_name}: {e}")
 
         # Sort by cursor_id and apply cursor-based pagination
@@ -320,10 +398,16 @@ async def get_active_orders(
 async def get_orders(
     filter_request: OrderFilterRequest,
     trading_history_service: TradingHistoryService = Depends(get_trading_history_service),
-    connector_service = Depends(get_connector_service)
+    connector_service: UnifiedConnectorService = Depends(get_connector_service)
 ):
     """
     Get historical order data across all or filtered accounts from the database/registry.
+
+    Orders come newest first. `pagination.next_cursor` is the cursor of the page's last
+    order; pass it back as `cursor` to get the orders older than it. It is `null` on the
+    last page. A cursor is a position, not a token: any `<created_at ISO>|<order id>` pages
+    from that point back, whether or not the order exists. A cursor not in that format is
+    refused with a 400.
 
     Args:
         filter_request: JSON payload with filtering criteria
@@ -331,91 +415,78 @@ async def get_orders(
     Returns:
         Paginated response with historical order data and pagination metadata
     """
-    try:
-        all_orders = []
+    before = _parse_order_cursor(filter_request.cursor) if filter_request.cursor else None
 
-        # Determine which accounts to query
+    try:
         if filter_request.account_names:
             accounts_to_check = filter_request.account_names
         else:
-            # Get all accounts
-            all_connectors = connector_service.get_all_trading_connectors()
-            accounts_to_check = list(all_connectors.keys())
+            accounts_to_check = list(connector_service.get_all_trading_connectors().keys())
 
-        # Collect orders from all specified accounts
-        for account_name in accounts_to_check:
-            try:
-                orders = await trading_history_service.get_orders(
-                    account_name=account_name,
-                    connector_name=(
-                        filter_request.connector_names[0]
-                        if filter_request.connector_names and len(filter_request.connector_names) == 1
-                        else None
-                    ),
-                    trading_pair=(
-                        filter_request.trading_pairs[0]
-                        if filter_request.trading_pairs and len(filter_request.trading_pairs) == 1
-                        else None
-                    ),
-                    status=filter_request.status,
-                    start_time=filter_request.start_time,
-                    end_time=filter_request.end_time,
-                    order_ids=filter_request.order_ids,
-                    limit=filter_request.limit * 2,  # Get more for filtering
-                    offset=0,
-                )
-                # Add cursor-friendly identifier to each order
-                for order in orders:
-                    order["_cursor_id"] = f"{order.get('timestamp', 0)}:{order.get('client_order_id', '')}"
-                all_orders.extend(orders)
-            except TypeError as e:
-                # A TypeError here is never a per-account data problem: it means
-                # this router is calling a service whose signature does not match
-                # (the classic cause is a partially-mounted call chain, where
-                # routers/trading.py is overridden but the service or repository
-                # it calls is still the image's older copy).
-                #
-                # Swallowing it turned a BROKEN DEPLOYMENT into "this account has
-                # no orders" -- callers then treated live resting orders as gone.
-                # On 2026-09-11 that false-empty drove retry storms that fed a
-                # 429 cascade, and the connector's order tracker reacted by
-                # declaring real orders LOST and cancelling them, including an
-                # unrelated ETH take-profit. Fail loudly instead.
-                logger.error(
-                    f"ORDER LOOKUP IS BROKEN for {account_name}: {e}. "
-                    "This is a deployment/signature mismatch, not an empty "
-                    "result. Refusing to report 'no orders'."
-                )
-                raise HTTPException(
-                    status_code=500,
-                    detail=(
-                        f"order lookup misconfigured: {e}. An empty order list "
-                        "would be a false negative, so the request is failed "
-                        "instead."
-                    ),
-                )
-            except Exception as e:
-                # Log error but continue with other accounts
-                import logging
+        # One query over every account, cut at the cursor inside the database, so the page
+        # is exactly the `limit` newest orders older than the cursor. The extra row fetched
+        # past `limit` is how has_more is known without a second query.
+        #
+        # OURS: order_ids lets a caller look up specific orders directly (used by the
+        # /orders/fills reconciliation path) instead of paging through the newest N and
+        # filtering client-side, which silently misses anything aged out of that window.
+        result = await trading_history_service.search_orders(
+            account_names=accounts_to_check,
+            connector_names=filter_request.connector_names,
+            trading_pairs=filter_request.trading_pairs,
+            status=filter_request.status,
+            start_time=filter_request.start_time,
+            end_time=filter_request.end_time,
+            order_ids=filter_request.order_ids,
+            limit=filter_request.limit + 1,
+            before=before,
+        )
+        orders = result["orders"]
+        page = orders[: filter_request.limit]
+        has_more = len(orders) > filter_request.limit
 
-                logger.warning(f"Failed to get orders for {account_name}: {e}")
-
-        # Apply filters for multiple values
-        if filter_request.connector_names and len(filter_request.connector_names) > 1:
-            all_orders = [order for order in all_orders if order.get("connector_name") in filter_request.connector_names]
-        if filter_request.trading_pairs and len(filter_request.trading_pairs) > 1:
-            all_orders = [order for order in all_orders if order.get("trading_pair") in filter_request.trading_pairs]
-
-        # Sort by timestamp (most recent first) then cursor_id, and apply cursor-based pagination
-        return paginate_by_cursor(
-            all_orders,
-            filter_request.cursor,
-            filter_request.limit,
-            sort_key=lambda x: (x.get("timestamp", 0), x.get("_cursor_id", "")),
-            reverse=True,
+        return PaginatedResponse(
+            data=page,
+            pagination={
+                "limit": filter_request.limit,
+                "has_more": has_more,
+                "next_cursor": _order_cursor(page[-1]) if has_more else None,
+                "total_count": result["total_count"],
+            },
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching orders: {str(e)}")
+
+
+# An order's cursor is "<created_at ISO timestamp>|<client order id>". An ISO timestamp
+# never contains "|", so the first "|" splits it back whatever the order id holds.
+_ORDER_CURSOR_SEPARATOR = "|"
+
+
+def _order_cursor(order: Dict) -> str:
+    """The keyset cursor after `order`, built from the fields an order row really carries."""
+    return f"{order['created_at']}{_ORDER_CURSOR_SEPARATOR}{order['order_id']}"
+
+
+def _parse_order_cursor(cursor: str) -> Tuple[datetime, str]:
+    """Split a cursor from `_order_cursor` back into (created_at, client_order_id).
+
+    Only the format is checked. A well-formed cursor is a keyset position, and the order it
+    names need not exist, the same way `before` works in the repository. Anything
+    unreadable is refused rather than read as "start over": an unrecognised cursor used
+    to serve page one again, which a client walking the history cannot tell from
+    genuinely older orders.
+    """
+    created_at, _, client_order_id = cursor.partition(_ORDER_CURSOR_SEPARATOR)
+    try:
+        if not client_order_id:
+            raise ValueError("no client order id")
+        return datetime.fromisoformat(created_at), client_order_id
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid cursor {cursor!r}: pass back the next_cursor of a previous /trading/orders/search page",
+        )
 
 
 # Trade History
@@ -423,7 +494,7 @@ async def get_orders(
 async def get_trades(
     filter_request: TradeFilterRequest,
     trading_history_service: TradingHistoryService = Depends(get_trading_history_service),
-    connector_service = Depends(get_connector_service)
+    connector_service: UnifiedConnectorService = Depends(get_connector_service)
 ):
     """
     Get trade history across all or filtered accounts with complex filtering.
@@ -476,8 +547,6 @@ async def get_trades(
                 all_trades.extend(trades)
             except Exception as e:
                 # Log error but continue with other accounts
-                import logging
-
                 logger.warning(f"Failed to get trades for {account_name}: {e}")
 
         # Apply filters for multiple values
@@ -1351,17 +1420,20 @@ async def set_position_mode(
         account_name: Name of the account
         connector_name: Name of the perpetual connector
         position_mode: Position mode to set (HEDGE or ONEWAY)
+        trading_pair: Optional scope where the mode is not account-wide (bitget product type, bybit symbol)
 
     Returns:
         Success message with status
 
     Raises:
-        HTTPException: 400 if not a perpetual connector or invalid position mode
+        HTTPException: 400 if not a perpetual connector, invalid position mode or unknown
+            trading pair; 502 if the exchange did not accept the switch
     """
     try:
         # Convert string to PositionMode enum
         mode = PositionMode[request.position_mode.upper()]
-        result = await accounts_service.set_position_mode(account_name, connector_name, mode)
+        result = await accounts_service.set_position_mode(
+            account_name, connector_name, mode, trading_pair=request.trading_pair)
         return result
     except KeyError:
         raise HTTPException(
@@ -1419,7 +1491,8 @@ async def set_leverage(
         Dictionary with success status and message
 
     Raises:
-        HTTPException: 400 for invalid parameters or non-perpetual connector, 404 for account/connector not found, 500 for execution errors
+        HTTPException: 400 for invalid parameters or non-perpetual connector, 404 for account/connector
+            not found, 500 for execution errors
     """
     try:
         result = await accounts_service.set_leverage(
@@ -1436,7 +1509,7 @@ async def set_leverage(
 async def get_funding_payments(
     filter_request: FundingPaymentFilterRequest,
     trading_history_service: TradingHistoryService = Depends(get_trading_history_service),
-    connector_service = Depends(get_connector_service)
+    connector_service: UnifiedConnectorService = Depends(get_connector_service)
 ):
     """
     Get funding payment history across all or filtered perpetual connectors.
@@ -1482,13 +1555,12 @@ async def get_funding_payments(
                             # Add cursor-friendly identifier to each payment
                             for payment in payments:
                                 payment["_cursor_id"] = (
-                                    f"{account_name}:{connector_name}:{payment.get('timestamp', '')}:{payment.get('trading_pair', '')}"
+                                    f"{account_name}:{connector_name}:"
+                                    f"{payment.get('timestamp', '')}:{payment.get('trading_pair', '')}"
                                 )
                             all_funding_payments.extend(payments)
                         except Exception as e:
                             # Log error but continue with other connectors
-                            import logging
-
                             logger.warning(f"Failed to get funding payments for {account_name}/{connector_name}: {e}")
 
         # Sort by timestamp (most recent first) then cursor_id, and apply cursor-based pagination
@@ -1554,9 +1626,23 @@ def _standardize_in_flight_order_response(order, account_name: str, connector_na
         "amount": float(order.amount) if order.amount and not math.isnan(float(order.amount)) else 0,
         "price": float(order.price) if order.price and not math.isnan(float(order.price)) else None,
         "status": status,
-        "filled_amount": float(getattr(order, "executed_amount_base", 0) or 0) if not math.isnan(float(getattr(order, "executed_amount_base", 0) or 0)) else 0,
-        "average_fill_price": float(getattr(order, "last_executed_price", 0)) if getattr(order, "last_executed_price", None) and not math.isnan(float(getattr(order, "last_executed_price", 0))) else None,
-        "fee_paid": float(getattr(order, "cumulative_fee_paid_quote", 0)) if getattr(order, "cumulative_fee_paid_quote", None) and not math.isnan(float(getattr(order, "cumulative_fee_paid_quote", 0))) else None,
+        "filled_amount": (
+            float(getattr(order, "executed_amount_base", 0) or 0)
+            if not math.isnan(float(getattr(order, "executed_amount_base", 0) or 0))
+            else 0
+        ),
+        "average_fill_price": (
+            float(getattr(order, "last_executed_price", 0))
+            if getattr(order, "last_executed_price", None)
+            and not math.isnan(float(getattr(order, "last_executed_price", 0)))
+            else None
+        ),
+        "fee_paid": (
+            float(getattr(order, "cumulative_fee_paid_quote", 0))
+            if getattr(order, "cumulative_fee_paid_quote", None)
+            and not math.isnan(float(getattr(order, "cumulative_fee_paid_quote", 0)))
+            else None
+        ),
         "fee_currency": None,  # InFlightOrder doesn't store fee currency directly
         "created_at": created_at,
         "updated_at": updated_at,
