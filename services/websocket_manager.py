@@ -313,32 +313,31 @@ class WebSocketManager:
 
     @staticmethod
     async def _send_json(websocket: WebSocket, data: dict):
-        """Send, turning Starlette's send-after-close RuntimeError into ConnectionError: only a failed
-        SEND means the client is gone, so the push loops stop on that and nothing else. A bare RuntimeError
-        from elsewhere (e.g. a fetch) must NOT be caught as a disconnect -- it stays a logged-and-retried
-        error, or every transient read error would silently end one subscription while other streams on
-        the same socket stay up."""
-        try:
-            await websocket.send_json(data)
-        except RuntimeError as e:
-            raise ConnectionError(str(e)) from e
+        await websocket.send_json(data)
 
     @staticmethod
     async def _send_or_stop(websocket: WebSocket, sub: Subscription, msg_type: str, message: dict) -> bool:
         """Push one frame; return False when the client is gone and the loop must stop.
 
-        Only the send is guarded, via _send_json so a Starlette send-after-close RuntimeError arrives
-        here already translated to ConnectionError -- this catches (WebSocketDisconnect,
-        _ClientDisconnected, ConnectionError) and deliberately NOT a bare RuntimeError, so a RuntimeError
-        raised by a *fetch* (connector still initialising, transient upstream error) stays a service
-        fault that the caller's `except Exception` branch logs and retries, rather than silently ending
-        the subscription. Mirrors services/executor_ws_manager.py.
+        Only the send is guarded. A RuntimeError raised by a *fetch* is a service
+        fault (connector still initialising, transient upstream error), not a
+        dropped client, so it must stay with the caller's `except Exception`
+        branch, which logs it and retries on the next interval. Mirrors
+        services/executor_ws_manager.py.
+
+        PIVOT PATCH: also catches uvicorn's `_ClientDisconnected` (an OSError
+        subclass) in a separate except clause -- upstream's tuple misses it, which
+        otherwise reaches the caller's `except Exception` and gets logged/retried
+        as if it were a service fault instead of ending the dead subscription.
         """
         try:
-            await WebSocketManager._send_json(websocket, message)
+            await websocket.send_json(message)
             return True
-        except (WebSocketDisconnect, _ClientDisconnected, ConnectionError):
+        except (WebSocketDisconnect, RuntimeError):
             logger.info(f"WebSocket disconnected, stopping {msg_type} push [{sub.subscription_id}]")
+            return False
+        except _ClientDisconnected:
+            logger.info(f"WebSocket client disconnected, stopping {msg_type} push [{sub.subscription_id}]")
             return False
 
     @staticmethod
