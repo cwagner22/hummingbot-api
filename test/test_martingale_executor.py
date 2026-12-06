@@ -790,3 +790,57 @@ def test_usdt_market_price_past_tp_does_not_end_the_cycle_or_cancel_safety_order
     ex._status = RunnableStatus.RUNNING
     ex.control_take_profit()
     assert cancelled == [] and ex._status == RunnableStatus.RUNNING
+
+
+# ── spot: wait for the old take-profit's cancel before placing the new one ─────
+# ZIG 2026-12-06: cancel and re-place went out back to back; Bybit still held the old order's funds and refused
+# the new one 9 times during a fast run of sells, and the executor stopped at max_retries.
+
+def _spot_harness(monkeypatch):
+    h = _Harness(monkeypatch)
+    h.ex.config.connector_name = "bybit"
+    h.ex.config.trading_pair = "ZIG-USDT"
+    h.ex.connectors = {"bybit": SimpleNamespace(
+        trading_rules={"ZIG-USDT": SimpleNamespace(min_order_size=Decimal("0.1"))})}
+    return h
+
+
+def test_spot_new_tp_waits_until_the_old_one_is_cancelled(monkeypatch):
+    h = _spot_harness(monkeypatch)
+    h.now(0.0)
+    h.fill(Decimal("100"))
+    assert len(h.placed) == 1
+    old = h.ex._close_orders[0].order
+    h.now(5.0)
+    h.fill(Decimal("50"))                      # a sale: the take-profit must grow to 150
+    assert [c[1] for c in h.cancels] == ["tp1"]
+    assert len(h.placed) == 1                  # not placed while the old one still holds the funds
+    h.now(6.0); h.tick()
+    assert len(h.placed) == 1 and len(h.cancels) == 1   # still open: wait, no second cancel
+    old.is_open = False                        # exchange confirms the cancel
+    old.is_done = True
+    h.now(7.0); h.tick()
+    assert len(h.placed) == 2 and h.placed[-1][2] == Decimal("150")
+    assert len(h.cancels) == 1                 # the confirmed-cancelled order is not cancelled again
+
+
+def test_spot_places_anyway_when_the_cancel_is_never_confirmed(monkeypatch):
+    h = _spot_harness(monkeypatch)
+    h.now(0.0)
+    h.fill(Decimal("100"))
+    h.now(5.0)
+    h.fill(Decimal("50"))
+    for t in range(6, 20):
+        h.now(float(t)); h.tick()
+    assert len(h.placed) == 1
+    h.now(21.0); h.tick()
+    assert len(h.placed) == 2 and h.placed[-1][2] == Decimal("150")
+
+
+def test_perp_still_cancels_and_places_in_one_step(monkeypatch):
+    h = _Harness(monkeypatch)
+    h.now(0.0)
+    h.fill(Decimal("100"))
+    h.now(5.0)
+    h.fill(Decimal("50"))
+    assert [c[1] for c in h.cancels] == ["tp1"] and len(h.placed) == 2

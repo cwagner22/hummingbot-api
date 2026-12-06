@@ -295,9 +295,18 @@ class MartingaleDCAExecutor(DCAExecutor):
     TP_VERIFY_SECONDS = 6.0
     TP_VERIFY_MAX_RETRIES = 3
 
+    # Spot only: the old take-profit is cancelled first and the new one placed once the exchange confirms
+    # the cancel. A spot venue keeps the old order's funds locked until then and refuses the new order
+    # (ZIG 2026-12-06: cancel and re-place sent back to back, Bybit refused 9 re-placed take-profits during a
+    # fast run of sells; each refusal counted toward max_retries and the executor stopped). Waits at most
+    # TP_CANCEL_WAIT_SECONDS, then places anyway (the old behaviour).
+    TP_CANCEL_WAIT_SECONDS = 15.0
+    TP_CANCEL_POLL_SECONDS = 1.0
+
     _tp_last_placed_ts: Optional[float] = None
     _tp_refresh_due: Optional[float] = None
     _tp_verify_retries: int = 0
+    _tp_cancel_started: Optional[float] = None
 
     def process_order_filled_event(self, event_tag: int, market: ConnectorBase, event: OrderFilledEvent):
         super().process_order_filled_event(event_tag, market, event)
@@ -322,7 +331,31 @@ class MartingaleDCAExecutor(DCAExecutor):
         else:
             self._tp_refresh_due = last + self.TP_SETTLE_SECONDS
 
+    def _tp_waiting_for_cancel(self, now: Optional[float]) -> bool:
+        """Spot: cancel the resting take-profit(s) and report True while the exchange still has one open."""
+        if now is None or self.is_perpetual_connector(self.config.connector_name):
+            return False
+        live = [t for t in self._close_orders if t.order is not None and t.order.is_open]
+        if not live:
+            self._tp_cancel_started = None
+            return False
+        if self._tp_cancel_started is None:
+            self._tp_cancel_started = now
+            for tracked in live:
+                self._strategy.cancel(connector_name=self.config.connector_name,
+                                      trading_pair=self.config.trading_pair, order_id=tracked.order_id)
+            return True
+        if now - self._tp_cancel_started < self.TP_CANCEL_WAIT_SECONDS:
+            return True
+        self.logger().warning(f"take-profit cancel not confirmed after {self.TP_CANCEL_WAIT_SECONDS:.0f}s; "
+                              f"placing the new one anyway")
+        self._tp_cancel_started = None
+        return False
+
     def _place_standing_tp(self, now: Optional[float]):
+        if self._tp_waiting_for_cancel(now):
+            self._tp_refresh_due = now + self.TP_CANCEL_POLL_SECONDS
+            return
         self._refresh_standing_tp_order()
         if now is not None:
             self._tp_last_placed_ts = now
@@ -418,11 +451,12 @@ class MartingaleDCAExecutor(DCAExecutor):
 
         # Cancel this executor's existing standing TP order(s) by id, unconditionally.
         for tracked in list(self._close_orders):
-            self._strategy.cancel(
-                connector_name=self.config.connector_name,
-                trading_pair=self.config.trading_pair,
-                order_id=tracked.order_id,
-            )
+            if tracked.order is None or not getattr(tracked.order, "is_done", False):
+                self._strategy.cancel(
+                    connector_name=self.config.connector_name,
+                    trading_pair=self.config.trading_pair,
+                    order_id=tracked.order_id,
+                )
             self._close_orders.remove(tracked)
 
         # Size the TP to the REAL exchange position, not blindly to one source.
@@ -492,8 +526,9 @@ class MartingaleDCAExecutor(DCAExecutor):
         else:
             tp_price, close_side, order_type = self._vb_tp_price, TradeType.BUY, OrderType.LIMIT
         for tracked in list(self._close_orders):
-            self._strategy.cancel(connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
-                                  order_id=tracked.order_id)
+            if tracked.order is None or not getattr(tracked.order, "is_done", False):
+                self._strategy.cancel(connector_name=self.config.connector_name,
+                                      trading_pair=self.config.trading_pair, order_id=tracked.order_id)
             done = tracked.executed_amount_base or Decimal("0")
             if done > Decimal("0"):
                 self._vb_prior_coins += done
