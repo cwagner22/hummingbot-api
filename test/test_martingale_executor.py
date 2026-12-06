@@ -844,3 +844,13 @@ def test_perp_still_cancels_and_places_in_one_step(monkeypatch):
     h.now(5.0)
     h.fill(Decimal("50"))
     assert [c[1] for c in h.cancels] == ["tp1"] and len(h.placed) == 2
+
+
+def test_persist_survives_an_order_whose_to_json_raises():
+    class _Bad:
+        def to_json(self):
+            raise IndexError("list index out of range")
+    bad = SimpleNamespace(order_id="f1", order=_Bad())
+    good = SimpleNamespace(order_id="f2", order=SimpleNamespace(to_json=lambda: {"x": 1}))
+    assert MartingaleDCAExecutor._tracked_order_to_dict(bad) == {"order_id": "f1", "order_json": None}
+    assert MartingaleDCAExecutor._tracked_order_to_dict(good) == {"order_id": "f2", "order_json": {"x": 1}}

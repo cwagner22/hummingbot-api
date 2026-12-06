@@ -708,6 +708,18 @@ class MartingaleDCAExecutor(DCAExecutor):
     # every martingale_executor, on every connector, in every mode.
 
     @staticmethod
+    def _order_json(tracked: TrackedOrder) -> Optional[Dict[str, Any]]:
+        # An order that never reached the exchange (refused at submit) can come back from a restore without a usable
+        # trading pair; its to_json() raises and must not stop the whole executor from being saved (2026-12-06:
+        # two refused take-profits made every save fail after a restart).
+        if tracked.order is None:
+            return None
+        try:
+            return tracked.order.to_json()
+        except Exception:
+            return None
+
+    @staticmethod
     def _tracked_order_to_dict(tracked: TrackedOrder) -> Dict[str, Any]:
         return {
             "order_id": tracked.order_id,
@@ -716,7 +728,7 @@ class MartingaleDCAExecutor(DCAExecutor):
             # the order ledger still knows about this order (see
             # ExecutorService._resolve_restored_order). Never used to resurrect
             # an order as still-open; only accepted there if already terminal.
-            "order_json": tracked.order.to_json() if tracked.order is not None else None,
+            "order_json": MartingaleDCAExecutor._order_json(tracked),
         }
 
     def get_persistable_state(self) -> Dict[str, Any]:
